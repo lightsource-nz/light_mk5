@@ -306,7 +306,13 @@ unchanged; what it implements is the stack's host-controller seam.
   alarm. That is safe because queueing happens inside the critical section, where the handler
   cannot be using the bus. Without it, a message forwarded from one instrument to another waited
   a millisecond for the next frame. A NAK or the packets after the first carry on at the frame
-  ticks, and control transfers and interrupt pipes never leave them. The handler and its helpers
+  ticks, and control transfers never leave them. **An instrument's input is also polled between
+  frames**, four times a frame, whenever the stack finds its ring empty and the frame has room. It
+  is run from the thread side under the critical section in the same way. MIDI's endpoints are
+  bulk, which a host may poll as often as the bus allows, so a message waits a quarter of a frame
+  for its poll at most rather than a whole one. Only a pipe opened to be polled every frame is
+  polled between them; a hub's status pipe is a true interrupt endpoint with an interval of its
+  own, and stays on the frame ticks. The handler and its helpers
   are placed in RAM (the SDK's time-critical section), with the CRC tables and the pre-encoded
   handshakes beside them.
 - **One rule makes the sharing safe: the handler and the futures run on the same core.** The

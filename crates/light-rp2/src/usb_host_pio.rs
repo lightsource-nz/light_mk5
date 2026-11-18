@@ -16,9 +16,11 @@
 //! One transaction per endpoint per frame, as the reference host does it. That bounds a frame's
 //! work to a few hundred microseconds with every slot busy, and bounds the latency of any
 //! endpoint to a millisecond -- which is the interval the native controller polls a MIDI
-//! endpoint at anyway. The one exception is a bulk OUT's first packet, which goes the moment it
-//! is queued if the frame has room for it (see `send_now`), so a forwarded message does not
-//! wait for the next frame.
+//! endpoint at anyway. Two exceptions run from the thread side between frames, when the frame
+//! has room for them: a bulk OUT's first packet goes the moment it is queued (see `send_now`),
+//! so a forwarded message does not wait for the next frame; and an instrument's input is asked
+//! for its next packet four times a frame (see `poll_now`), so a message waits a quarter of a
+//! frame for it at most rather than a whole one.
 //!
 //! What the two sides share is in one static, and the rule is simple because the handler and
 //! the futures run on the SAME core: the handler is atomic against everything else on that
@@ -70,9 +72,12 @@ const SOF_LEAD_US: u32 = 30;
 /// itself takes time, and a target the counter passes before it lands is one it never meets.
 const ALARM_MARGIN_US: i32 = 5;
 /// How long before the frame alarm a transaction may still be run from the thread side (see
-/// `send_now`): a full 64-byte packet with its token and handshake is about 60 us on the wire,
-/// and the bus must be quiet, with interrupts back on, when the alarm fires.
+/// `send_now` and `poll_now`): a full 64-byte packet with its token and handshake is about
+/// 60 us on the wire, and the bus must be quiet, with interrupts back on, when the alarm fires.
 const AT_ONCE_US: i32 = 120;
+/// How often an instrument's input is asked for its next packet between frames (see
+/// `poll_now`): four times a frame.
+const PIPE_POLL_US: u32 = 250;
 
 unsafe extern "C" {
         //   the SDK owns the RAM vector table; the handler is installed through it
@@ -139,6 +144,8 @@ struct Slot {
         ring_head: u8,
         ring_tail: u8,
         ring_dropped: u32,
+        /// When an interrupt pipe was last polled, by the frame or between frames.
+        polled_at: u32,
 }
 
 /// Every field zero: see `Token`. The packet size and the interval are set when a slot is taken.
@@ -167,6 +174,7 @@ const EMPTY_SLOT: Slot = Slot {
         ring_head: 0,
         ring_tail: 0,
         ring_dropped: 0,
+        polled_at: 0,
 };
 
 /// The root port: what is attached and whether the bus is running.
@@ -217,6 +225,8 @@ pub struct Stats {
         pub busy_us: u64,
         /// The part of `busy_us` that was bulk OUTs sent the moment they were queued.
         pub send_now_us: u64,
+        /// The part of `busy_us` that was instruments' inputs polled between frames.
+        pub poll_now_us: u64,
         /// The most of `busy_us` in any one second, counted in whole thousand-frame seconds.
         pub peak_second_us: u32,
         /// Sends whose end never came and receives that would not stop, each cut off at its
@@ -272,7 +282,7 @@ static ENGINE: Shared = Shared(UnsafeCell::new(Engine {
         bus: None,
         root: Root { connected: false, low_speed: false, suspended: false, detect_pending: false, frame: 0, sof: [0; usb_pio::encoded_len(4)], sof_len: 0 },
         slots: [EMPTY_SLOT; SLOTS],
-        stats: Stats { frames: 0, worst_frame_us: 0, worst_late_us: 0, errors: 0, failed_writes: 0, pipe_miss_runs: 0, missed_in: 0, missed_out: 0, pipe_dropped: 0, answered: 0, last_miss: Miss { token: 0, started: 0, bytes: 0, first: [0; 2] }, busy_us: 0, send_now_us: 0, peak_second_us: 0, sends_cut_off: 0, receives_cut_off: 0 },
+        stats: Stats { frames: 0, worst_frame_us: 0, worst_late_us: 0, errors: 0, failed_writes: 0, pipe_miss_runs: 0, missed_in: 0, missed_out: 0, pipe_dropped: 0, answered: 0, last_miss: Miss { token: 0, started: 0, bytes: 0, first: [0; 2] }, busy_us: 0, send_now_us: 0, poll_now_us: 0, peak_second_us: 0, sends_cut_off: 0, receives_cut_off: 0 },
         alarm_target: 0,
         second_busy_us: 0,
 }));
@@ -400,6 +410,7 @@ fn frame(e: &mut Engine) {
                                                 continue;
                                         }
                                         slot.countdown = slot.interval.saturating_sub(1);
+                                        slot.polled_at = micros();
                                 }
                                 match slot.token {
                                         Token::Setup => setup_transaction(bus, slot, stats),
@@ -740,6 +751,42 @@ fn send_now(e: &mut Engine, idx: usize) {
         count_busy(e, took);
 }
 
+/// An instrument's input asked for its next packet now, between frames, when the stack finds
+/// its ring empty and a quarter of a frame has passed since it was last asked.
+///
+///   THE FRAME'S ONE POLL WAS MOST OF WHAT A MESSAGE WAITED. An instrument cannot send until
+/// it is asked, and asked once a frame, a message waited anywhere up to a millisecond for it.
+/// MIDI's endpoints are bulk, which a host may poll as often as the bus allows; this polls them
+/// four times a frame, from the thread side under the critical section as `send_now` does.
+/// Only a pipe opened to be polled every frame is polled between them -- an instrument's input.
+/// A hub's status pipe is a true interrupt endpoint with an interval of its own, and stays on
+/// the frame ticks.
+#[inline(always)]
+fn poll_now(e: &mut Engine, idx: usize) {
+        let Engine { bus, root, slots, stats, alarm_target, .. } = e;
+        let Some(bus) = bus.as_mut() else { return };
+        if !root.connected || root.suspended || root.low_speed {
+                return;
+        }
+        let slot = &mut slots[idx];
+        if !(slot.allocated && slot.has_transfer && slot.periodic && slot.interval == 1) || ring_full(slot) {
+                return;
+        }
+        let began = micros();
+        if began.wrapping_sub(slot.polled_at) < PIPE_POLL_US {
+                return;
+        }
+        let before_alarm = alarm_target.wrapping_sub(SOF_LEAD_US).wrapping_sub(began) as i32;
+        if before_alarm < AT_ONCE_US {
+                return;
+        }
+        slot.polled_at = began;
+        in_transaction(bus, slot, stats);
+        let took = micros().wrapping_sub(began);
+        e.stats.poll_now_us = e.stats.poll_now_us.wrapping_add(u64::from(took));
+        count_busy(e, took);
+}
+
 /// A transfer in flight: resolves to the bytes moved and the data toggle after it. Dropping
 /// it cancels the transfer.
 struct Transfer<'a> {
@@ -821,6 +868,10 @@ impl Stream for PioInterruptPipe {
         fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
                 let idx = self.slot;
                 let packet = with(|e| {
+                        if e.slots[idx].ring_tail == e.slots[idx].ring_head {
+                                // nothing waiting: ask the instrument now, if it is time
+                                poll_now(e, idx);
+                        }
                         let s = &mut e.slots[idx];
                         if s.ring_tail == s.ring_head {
                                 return None;
