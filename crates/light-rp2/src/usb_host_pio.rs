@@ -219,6 +219,10 @@ pub struct Stats {
         pub send_now_us: u64,
         /// The most of `busy_us` in any one second, counted in whole thousand-frame seconds.
         pub peak_second_us: u32,
+        /// Sends whose end never came and receives that would not stop, each cut off at its
+        /// bound rather than holding the core (the bus's own counts).
+        pub sends_cut_off: u32,
+        pub receives_cut_off: u32,
 }
 
 /// What the receiver saw on an unanswered transaction: the token that was sent, whether a
@@ -268,7 +272,7 @@ static ENGINE: Shared = Shared(UnsafeCell::new(Engine {
         bus: None,
         root: Root { connected: false, low_speed: false, suspended: false, detect_pending: false, frame: 0, sof: [0; usb_pio::encoded_len(4)], sof_len: 0 },
         slots: [EMPTY_SLOT; SLOTS],
-        stats: Stats { frames: 0, worst_frame_us: 0, worst_late_us: 0, errors: 0, failed_writes: 0, pipe_miss_runs: 0, missed_in: 0, missed_out: 0, pipe_dropped: 0, answered: 0, last_miss: Miss { token: 0, started: 0, bytes: 0, first: [0; 2] }, busy_us: 0, send_now_us: 0, peak_second_us: 0 },
+        stats: Stats { frames: 0, worst_frame_us: 0, worst_late_us: 0, errors: 0, failed_writes: 0, pipe_miss_runs: 0, missed_in: 0, missed_out: 0, pipe_dropped: 0, answered: 0, last_miss: Miss { token: 0, started: 0, bytes: 0, first: [0; 2] }, busy_us: 0, send_now_us: 0, peak_second_us: 0, sends_cut_off: 0, receives_cut_off: 0 },
         alarm_target: 0,
         second_busy_us: 0,
 }));
@@ -903,7 +907,14 @@ impl PioHostController {
 
         /// What the frame handler has counted.
         pub fn stats() -> Stats {
-                with(|e| e.stats)
+                with(|e| {
+                        let mut s = e.stats;
+                        if let Some(bus) = e.bus.as_ref() {
+                                s.sends_cut_off = bus.sends_cut_off.get();
+                                s.receives_cut_off = bus.receives_cut_off.get();
+                        }
+                        s
+                })
         }
 
         /// The frame number, as the bus carries it.

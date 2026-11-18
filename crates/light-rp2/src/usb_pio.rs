@@ -67,6 +67,8 @@
 //! find a low line with a "jump if high" instruction. Every raw line-state read in this module
 //! un-inverts.
 
+use core::cell::Cell;
+
 use crate::gpio;
 use crate::pac;
 
@@ -164,7 +166,17 @@ pub struct PioUsbBus {
         /// many bytes of it arrived. Bytes, not a bool, for the same reason as `e9_workaround`.
         pub rx_started: u8,
         pub rx_count: u8,
+        /// Sends whose end never came, cut off at `SEND_BOUND_US`, and receives that would not
+        /// stop -- a line that kept producing bytes -- cut off at `RECEIVE_BOUND_US`.
+        pub sends_cut_off: Cell<u32>,
+        pub receives_cut_off: Cell<u32>,
 }
+
+/// The longest a send may take before it is given up on: a full 64-byte data packet, stuffed,
+/// is about 55 us on the wire.
+const SEND_BOUND_US: u32 = 150;
+/// The longest a packet may keep arriving before it is given up on, for the same packet.
+const RECEIVE_BOUND_US: u32 = 150;
 
 impl PioUsbBus {
         /// Claim PIO0 whole -- all three state machines and all 32 instructions -- the DMA channel
@@ -274,7 +286,7 @@ impl PioUsbBus {
                 let sysinfo = unsafe { &*pac::SYSINFO::ptr() };
                 let e9_workaround = u8::from(sysinfo.chip_id().read().revision().bits() <= 2);
 
-                Self { pin_dp, pin_dm, dma_ch, e9_workaround, rx: [0; RX_BUFFER], rx_started: 0, rx_count: 0 }
+                Self { pin_dp, pin_dm, dma_ch, e9_workaround, rx: [0; RX_BUFFER], rx_started: 0, rx_count: 0, sends_cut_off: Cell::new(0), receives_cut_off: Cell::new(0) }
         }
 
         /// The state of the two wires right now.
@@ -329,11 +341,36 @@ impl PioUsbBus {
                 ch.ch_read_addr().write(|w| unsafe { w.bits(encoded.as_ptr() as u32) });
                 ch.ch_al1_trans_count_trig().write(|w| unsafe { w.bits(encoded.len() as u32) });
                 pio.irq().write(|w| unsafe { w.bits(IRQ_TX_EOP) });
-                while pio.irq().read().bits() & IRQ_TX_EOP == 0 {}
+                //   EVERY WAIT HERE IS BOUNDED. The engine runs under the cross-core lock, so a
+                // send whose end never came held both cores: core 1 waited on the lock, and the
+                // console -- the one way to reach the board -- went silent with it. A send cut
+                // off is counted, its DMA aborted, and the transaction fails as a miss would; the
+                // next send starts the transmitter afresh
+                let start = micros();
+                while pio.irq().read().bits() & IRQ_TX_EOP == 0 {
+                        if micros().wrapping_sub(start) > SEND_BOUND_US {
+                                self.cut_off_send(dma);
+                                return;
+                        }
+                }
                 pio.irq().write(|w| unsafe { w.bits(IRQ_TX_EOP) });
                 //   the EOP flag rises at the start of the SE0; the bus is ours until the
                 // completion symbol has run the release instruction
-                while pio.sm(SM_TX).sm_addr().read().bits() < u32::from(SYM_COMP) {}
+                while pio.sm(SM_TX).sm_addr().read().bits() < u32::from(SYM_COMP) {
+                        if micros().wrapping_sub(start) > SEND_BOUND_US {
+                                self.cut_off_send(dma);
+                                return;
+                        }
+                }
+        }
+
+        /// A send that did not end: its DMA stopped, and counted.
+        #[inline(never)]
+        fn cut_off_send(&self, dma: &pac::dma::RegisterBlock) {
+                dma.chan_abort().write(|w| unsafe { w.bits(1 << self.dma_ch) });
+                let start = micros();
+                while dma.chan_abort().read().bits() != 0 && micros().wrapping_sub(start) < 10 {}
+                self.sends_cut_off.set(self.sends_cut_off.get().wrapping_add(1));
         }
 
         /// A token packet: PID, address, endpoint, CRC5.
@@ -372,7 +409,9 @@ impl PioUsbBus {
                 let pio = unsafe { &*pac::PIO0::ptr() };
                 sm_enable(pio, SM_RX, true);
                 pio.irq().write(|w| unsafe { w.bits(IRQ_RX_ALL) });
-                while pio.irq().read().bits() & IRQ_RX_ALL != 0 {}
+                // bounded as every wait under the engine's lock is (see `send`)
+                let start = micros();
+                while pio.irq().read().bits() & IRQ_RX_ALL != 0 && micros().wrapping_sub(start) <= 5 {}
         }
 
         /// Stop the decoder after a transaction, and forget the PID it saw: the next
@@ -450,7 +489,15 @@ impl PioUsbBus {
                 let mut crc_match = false;
                 let mut idx = 0usize;
                 let mut start = micros();
+                //   the silence timer restarts on every byte, so a line that never stops
+                // producing them -- babble -- would hold this loop, and the engine's lock, for
+                // ever. A packet is given a whole one's time and no more
+                let began = start;
                 loop {
+                        if micros().wrapping_sub(began) > RECEIVE_BOUND_US {
+                                self.receives_cut_off.set(self.receives_cut_off.get().wrapping_add(1));
+                                return None;
+                        }
                         if rx_level(pio) != 0 {
                                 let data = (pio.rxf(SM_RX).read().bits() >> 24) as u8;
                                 if idx < RX_BUFFER {
