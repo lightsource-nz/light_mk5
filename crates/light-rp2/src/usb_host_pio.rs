@@ -69,10 +69,10 @@ const SOF_LEAD_US: u32 = 30;
 /// How far ahead of the clock a newly set alarm must be to be sure of being reached: the write
 /// itself takes time, and a target the counter passes before it lands is one it never meets.
 const ALARM_MARGIN_US: i32 = 5;
-/// How long before the frame alarm a bulk OUT may still be sent the moment it is queued (see
+/// How long before the frame alarm a transaction may still be run from the thread side (see
 /// `send_now`): a full 64-byte packet with its token and handshake is about 60 us on the wire,
 /// and the bus must be quiet, with interrupts back on, when the alarm fires.
-const SEND_NOW_US: i32 = 120;
+const AT_ONCE_US: i32 = 120;
 
 unsafe extern "C" {
         //   the SDK owns the RAM vector table; the handler is installed through it
@@ -194,14 +194,31 @@ pub struct Stats {
         /// when the frame interrupt was taken later than its lead.
         pub worst_late_us: u32,
         /// Transfers that failed for want of an answer, and runs of an interrupt pipe's polls
-        /// that went unanswered (the pipe carries on).
+        /// that went unanswered (the pipe carries on). The two below are parts of it.
         pub errors: u32,
+        /// Bulk OUTs that failed: what they carried never reached the device.
+        pub failed_writes: u32,
+        /// Runs of an interrupt pipe's polls that went unanswered. Nothing is lost by one: the
+        /// device keeps what it had and is asked again.
+        pub pipe_miss_runs: u32,
+        /// Single transactions that went unanswered and were tried again, IN polls and OUT
+        /// writes: retried, so not lost unless a run of them failed the transfer.
+        pub missed_in: u32,
+        pub missed_out: u32,
         /// Packets an interrupt pipe lost because nothing collected the ones before.
         pub pipe_dropped: u32,
         /// Transactions a device answered at all, well-formed or not.
         pub answered: u32,
         /// The most recent transaction that went unanswered, as the receiver saw it.
         pub last_miss: Miss,
+        /// Microseconds the engine has held its core: every frame handler from its entry --
+        /// the wait for the SOF's exact microsecond included, since that is spent spinning --
+        /// and every bulk OUT sent the moment it was queued.
+        pub busy_us: u64,
+        /// The part of `busy_us` that was bulk OUTs sent the moment they were queued.
+        pub send_now_us: u64,
+        /// The most of `busy_us` in any one second, counted in whole thousand-frame seconds.
+        pub peak_second_us: u32,
 }
 
 /// What the receiver saw on an unanswered transaction: the token that was sent, whether a
@@ -220,6 +237,11 @@ pub struct Miss {
 #[inline(always)]
 fn note_miss(bus: &PioUsbBus, token: u8, stats: &mut Stats) {
         stats.last_miss = Miss { token, started: bus.rx_started, bytes: bus.rx_count, first: [bus.rx[0], bus.rx[1]] };
+        if token == PID_IN {
+                stats.missed_in = stats.missed_in.wrapping_add(1);
+        } else if token == PID_OUT {
+                stats.missed_out = stats.missed_out.wrapping_add(1);
+        }
 }
 
 struct Engine {
@@ -229,6 +251,8 @@ struct Engine {
         stats: Stats,
         /// The alarm's next target, kept so the tick does not drift.
         alarm_target: u32,
+        /// `busy_us` so far in the current thousand frames, for `peak_second_us`.
+        second_busy_us: u32,
 }
 
 /// The one engine, shared between the frame handler and the thread side on one core.
@@ -244,8 +268,9 @@ static ENGINE: Shared = Shared(UnsafeCell::new(Engine {
         bus: None,
         root: Root { connected: false, low_speed: false, suspended: false, detect_pending: false, frame: 0, sof: [0; usb_pio::encoded_len(4)], sof_len: 0 },
         slots: [EMPTY_SLOT; SLOTS],
-        stats: Stats { frames: 0, worst_frame_us: 0, worst_late_us: 0, errors: 0, pipe_dropped: 0, answered: 0, last_miss: Miss { token: 0, started: 0, bytes: 0, first: [0; 2] } },
+        stats: Stats { frames: 0, worst_frame_us: 0, worst_late_us: 0, errors: 0, failed_writes: 0, pipe_miss_runs: 0, missed_in: 0, missed_out: 0, pipe_dropped: 0, answered: 0, last_miss: Miss { token: 0, started: 0, bytes: 0, first: [0; 2] }, busy_us: 0, send_now_us: 0, peak_second_us: 0 },
         alarm_target: 0,
+        second_busy_us: 0,
 }));
 
 /// The thread side's one door into the engine: a critical section, so the frame handler
@@ -286,6 +311,7 @@ async fn yield_now() {
 extern "C" fn frame_irq() {
         // SAFETY: the handler is the one interrupt-context user; see the module's note
         let e = unsafe { &mut *ENGINE.0.get() };
+        let entered = micros();
         let timer = unsafe { &*pac::TIMER0::ptr() };
         timer.intr().write(|w| w.alarm_2().clear_bit_by_one());
         //   THE SOF GOES OUT ON THE MICROSECOND, not whenever the interrupt is taken. A hub times
@@ -319,11 +345,26 @@ extern "C" fn frame_irq() {
         }
         timer.alarm2().write(|w| unsafe { w.bits(e.alarm_target.wrapping_sub(SOF_LEAD_US)) });
         frame(e);
-        let took = micros().wrapping_sub(began);
+        let ended = micros();
+        let took = ended.wrapping_sub(began);
         if took > e.stats.worst_frame_us {
                 e.stats.worst_frame_us = took;
         }
         e.stats.frames = e.stats.frames.wrapping_add(1);
+        count_busy(e, ended.wrapping_sub(entered));
+        if e.stats.frames % 1_000 == 0 {
+                if e.second_busy_us > e.stats.peak_second_us {
+                        e.stats.peak_second_us = e.second_busy_us;
+                }
+                e.second_busy_us = 0;
+        }
+}
+
+/// Time the engine held its core, into the totals.
+#[inline(always)]
+fn count_busy(e: &mut Engine, us: u32) {
+        e.stats.busy_us = e.stats.busy_us.wrapping_add(u64::from(us));
+        e.second_busy_us = e.second_busy_us.saturating_add(us);
 }
 
 #[inline(always)]
@@ -424,6 +465,9 @@ fn complete(slot: &mut Slot, outcome: Outcome, stats: &mut Stats) {
         slot.outcome = outcome;
         if matches!(outcome, Outcome::Error | Outcome::Timeout) {
                 stats.errors = stats.errors.wrapping_add(1);
+                if slot.token == Token::Out && slot.endpoint != 0 {
+                        stats.failed_writes = stats.failed_writes.wrapping_add(1);
+                }
         }
 }
 
@@ -552,6 +596,7 @@ fn in_transaction(bus: &mut PioUsbBus, slot: &mut Slot, stats: &mut Stats) {
                                                 // business, which drops the pipe
                                                 slot.failed = 0;
                                                 stats.errors = stats.errors.wrapping_add(1);
+                                                stats.pipe_miss_runs = stats.pipe_miss_runs.wrapping_add(1);
                                         } else {
                                                 complete(slot, Outcome::Error, stats);
                                         }
@@ -675,16 +720,20 @@ fn submit(r: Request) -> Option<usize> {
 /// as before. Control transfers and the interrupt pipes stay on the tick.
 #[inline(always)]
 fn send_now(e: &mut Engine, idx: usize) {
-        let Engine { bus, root, slots, stats, alarm_target } = e;
+        let Engine { bus, root, slots, stats, alarm_target, .. } = e;
         let Some(bus) = bus.as_mut() else { return };
         if !root.connected || root.suspended || root.low_speed {
                 return;
         }
-        let before_alarm = alarm_target.wrapping_sub(SOF_LEAD_US).wrapping_sub(micros()) as i32;
-        if before_alarm < SEND_NOW_US {
+        let began = micros();
+        let before_alarm = alarm_target.wrapping_sub(SOF_LEAD_US).wrapping_sub(began) as i32;
+        if before_alarm < AT_ONCE_US {
                 return;
         }
         out_transaction(bus, &mut slots[idx], stats);
+        let took = micros().wrapping_sub(began);
+        e.stats.send_now_us = e.stats.send_now_us.wrapping_add(u64::from(took));
+        count_busy(e, took);
 }
 
 /// A transfer in flight: resolves to the bytes moved and the data toggle after it. Dropping
