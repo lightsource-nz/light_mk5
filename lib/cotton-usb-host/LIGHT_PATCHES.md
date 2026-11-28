@@ -33,3 +33,12 @@ A change here is tested there like any crate's.
   the reset's C_PORT_RESET, on a port with a device and nothing recorded there, enumerates it
   afresh. The reset a connection makes is unaffected: its device is recorded before that report
   is read. Enumeration after a reset is one function, `enumerate_port`, for both paths.
+- **A device that fails to enumerate on a hub port is tried again** (`usb_bus.rs`,
+  `enumerate_port_retrying`). Both paths above enumerated once; a failure was reported as
+  `EnumerationError` and nothing asked again, because the port stays connected and enabled and
+  the hub has no change to report. A device on a marginal link lost its port to an error, failed
+  the one enumeration after the recovery, and stayed connected, powered and unaddressed until the
+  hub itself was reset. Now the port is reset and the device enumerated again, three times, after
+  100, 200 and 300 ms. A failed attempt's record (and its address) is taken back first -- a
+  failed `set_address` used to leave the device recorded on the port, which the C_PORT_RESET
+  branch then read as "already there". Running out of addresses is not retried.

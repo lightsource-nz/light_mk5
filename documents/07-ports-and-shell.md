@@ -346,6 +346,15 @@ unchanged; what it implements is the stack's host-controller seam.
   scheduled one millisecond after a frame that was due tens of milliseconds ago is a target
   already passed, reached only when the 32-bit microsecond count wraps some seventy minutes later.
   Before this rule the host sent no frame again after the first commit on the production board.
+- **The engine can mark its transactions on a pin, for an oscilloscope to trigger on**
+  (`set_trigger`). Either the pin is high for the length of every transaction to one device, or
+  to all of them, or it is raised when a transaction goes unanswered and held until the next
+  one to that device or the next frame, whichever comes first, so a device that has gone does
+  not leave it high. With a capture whose trigger point sits late on the screen, the second
+  mode shows what the device did instead of answering: stayed silent, or replied with something
+  this end could not decode. The board chooses the pin and makes it an output; the engine only
+  sets and clears it, which costs a store at each end of a transaction, and with no trigger set
+  those stores change no pin.
 
 ### The wireless part — `wifi` (feature `wifi`)
 

@@ -2432,10 +2432,15 @@ fn handle_hub_packet_connected_new_device_fails() {
             hc.expect_clear_port_feature::<1, 16>(); // C_PORT_CONNECTION
             hc.expect_set_port_feature::<1, 4>(); // PORT_RESET
             hc.expect_get_port_status::<1, 3, 0>(); // ENABLED
+            // light_mk5: reset and tried again, each time failing the same way
+            for _ in 0..ENUMERATION_RETRIES {
+                hc.expect_set_port_feature::<1, 4>(); // PORT_RESET
+                hc.expect_get_port_status::<1, 3, 0>(); // ENABLED
+            }
 
-            // new_device(): first call (wLength == 8)
+            // new_device(): first call (wLength == 8), at every attempt
             hc.expect_control_transfer()
-                .times(1)
+                .times(1 + ENUMERATION_RETRIES)
                 .withf(is_get_device_descriptor::<8>)
                 .returning(control_transfer_timeout);
         },
@@ -2450,6 +2455,66 @@ fn handle_hub_packet_connected_new_device_fails() {
             let poll = fut.poll(f.c);
             let result = unwrap_poll(poll).unwrap();
             assert_eq!(result, Err(UsbError::Timeout));
+        },
+    );
+}
+
+#[test]
+fn handle_hub_packet_connected_new_device_fails_once() {
+    // light_mk5: the first enumeration fails, the retry finds the device
+    do_test(
+        |hc| {
+            hc.expect_multi_interrupt_pipe_ignored();
+            hc.expect_get_port_status::<1, 1, 1>(); // CONNECTION, C_PORT_CONNECTION
+            hc.expect_clear_port_feature::<1, 16>(); // C_PORT_CONNECTION
+            hc.expect_set_port_feature::<1, 4>(); // PORT_RESET
+            hc.expect_get_port_status::<1, 3, 0>(); // ENABLED
+            hc.expect_control_transfer()
+                .times(1)
+                .withf(is_get_device_descriptor::<8>)
+                .returning(control_transfer_timeout);
+            hc.expect_set_port_feature::<1, 4>(); // PORT_RESET, the retry
+            hc.expect_get_port_status::<1, 3, 0>(); // ENABLED
+            hc.expect_get_device_descriptor_prefix();
+            hc.expect_get_device_descriptor();
+            hc.expect_set_address::<31>();
+        },
+        |f| {
+            let p = port_1_of_hub_5();
+            let fut =
+                pin!(f.bus.handle_hub_packet(&f.hub_state, &p, no_delay));
+            let poll = fut.poll(f.c);
+            let result = unwrap_poll(poll).unwrap();
+            assert!(matches!(result, Ok(DeviceEvent::Connect(..))));
+            assert_eq!(f.hub_state.topology.borrow().child_at(5, 1), Some(31));
+        },
+    );
+}
+
+#[test]
+fn handle_hub_packet_connected_new_device_fails_then_gone() {
+    // light_mk5: the device leaves between attempts; its own change reports that
+    do_test(
+        |hc| {
+            hc.expect_multi_interrupt_pipe_ignored();
+            hc.expect_get_port_status::<1, 1, 1>(); // CONNECTION, C_PORT_CONNECTION
+            hc.expect_clear_port_feature::<1, 16>(); // C_PORT_CONNECTION
+            hc.expect_set_port_feature::<1, 4>(); // PORT_RESET
+            hc.expect_get_port_status::<1, 3, 0>(); // ENABLED
+            hc.expect_control_transfer()
+                .times(1)
+                .withf(is_get_device_descriptor::<8>)
+                .returning(control_transfer_timeout);
+            hc.expect_set_port_feature::<1, 4>(); // PORT_RESET, the retry
+            hc.expect_get_port_status::<1, 0, 1>(); // not connected
+        },
+        |f| {
+            let p = port_1_of_hub_5();
+            let fut =
+                pin!(f.bus.handle_hub_packet(&f.hub_state, &p, no_delay));
+            let poll = fut.poll(f.c);
+            let result = unwrap_poll(poll).unwrap();
+            assert_eq!(result, Ok(DeviceEvent::None));
         },
     );
 }
@@ -2495,12 +2560,19 @@ fn handle_hub_packet_enabled_set_address_fails() {
             hc.expect_clear_port_feature::<1, 16>(); // C_PORT_CONNECTION
             hc.expect_set_port_feature::<1, 4>(); // PORT_RESET
             hc.expect_get_port_status::<1, 3, 0>(); // ENABLED
-            hc.expect_get_device_descriptor_prefix();
-            hc.expect_get_device_descriptor();
+            for _ in 0..ENUMERATION_RETRIES {
+                hc.expect_set_port_feature::<1, 4>(); // PORT_RESET
+                hc.expect_get_port_status::<1, 3, 0>(); // ENABLED
+            }
+            for _ in 0..=ENUMERATION_RETRIES {
+                hc.expect_get_device_descriptor_prefix();
+                hc.expect_get_device_descriptor();
+            }
 
-            // Set address (31)
+            // Set address (31): the same address each time, since a failed attempt's
+            // is given back
             hc.expect_control_transfer()
-                .times(1)
+                .times(1 + ENUMERATION_RETRIES)
                 .withf(is_set_address::<31>)
                 .returning(control_transfer_timeout);
         },
@@ -2515,6 +2587,8 @@ fn handle_hub_packet_enabled_set_address_fails() {
             let poll = fut.poll(f.c);
             let result = unwrap_poll(poll).unwrap();
             assert_eq!(result, Err(UsbError::Timeout));
+            // light_mk5: nothing left recorded, so a later reset report retries
+            assert_eq!(f.hub_state.topology.borrow().child_at(5, 1), None);
         },
     );
 }
@@ -2624,13 +2698,19 @@ fn handle_hub_packet_connected_hub_new_hub_fails() {
             hc.expect_clear_port_feature::<1, 16>(); // C_PORT_CONNECTION
             hc.expect_set_port_feature::<1, 4>(); // PORT_RESET
             hc.expect_get_port_status::<1, 3, 0>(); // ENABLED
-            hc.expect_get_device_descriptor_prefix_hub();
-            hc.expect_get_device_descriptor_hub();
-            hc.expect_set_address::<1>();
+            for _ in 0..ENUMERATION_RETRIES {
+                hc.expect_set_port_feature::<1, 4>(); // PORT_RESET
+                hc.expect_get_port_status::<1, 3, 0>(); // ENABLED
+            }
+            for _ in 0..=ENUMERATION_RETRIES {
+                hc.expect_get_device_descriptor_prefix_hub();
+                hc.expect_get_device_descriptor_hub();
+                hc.expect_set_address::<1>();
+            }
 
-            // new_hub(): get_basic_configuration
+            // new_hub(): get_basic_configuration, at every attempt
             hc.expect_control_transfer()
-                .times(1)
+                .times(1 + ENUMERATION_RETRIES)
                 .withf(is_get_configuration_descriptor::<1>)
                 .returning(control_transfer_timeout);
         },

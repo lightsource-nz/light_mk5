@@ -1273,7 +1273,13 @@ impl<HC: HostController> UsbBus<HC> {
                     if (state & 2) != 0 {
                         // port is now ENABLED i.e. operational
                         return self
-                            .enumerate_port(hub_state, packet.address, port, state)
+                            .enumerate_port_retrying(
+                                hub_state,
+                                packet.address,
+                                port,
+                                state,
+                                &delay_ms,
+                            )
                             .await;
                     }
                 } else if bit == 1 && (state & 3) == 1 {
@@ -1305,7 +1311,13 @@ impl<HC: HostController> UsbBus<HC> {
                     // the reset recovery time (USB 2.0 s7.1.7.3) and enumerate it afresh.
                     delay_ms(10).await;
                     return self
-                        .enumerate_port(hub_state, packet.address, port, state)
+                        .enumerate_port_retrying(
+                            hub_state,
+                            packet.address,
+                            port,
+                            state,
+                            &delay_ms,
+                        )
                         .await;
                 }
             }
@@ -1347,7 +1359,70 @@ impl<HC: HostController> UsbBus<HC> {
 
         Ok(DeviceEvent::Connect(device, info))
     }
+
+    /// light_mk5: [`enumerate_port`](Self::enumerate_port), and if it fails, the port reset
+    /// and the device enumerated again -- `ENUMERATION_RETRIES` times, each after a longer
+    /// pause.
+    ///
+    /// A FAILED ENUMERATION WAS THE END OF A DEVICE. It happens after the reset a
+    /// connection makes, or the one that recovers a port the hub disabled, and in both
+    /// cases the port stays connected and enabled afterwards: the hub has nothing new to
+    /// report, so nothing ever asked again. A device on a marginal link -- a worn cable, a
+    /// probe on its data lines -- lost its port to an error and then failed the one
+    /// enumeration that followed, and stayed connected, powered and unaddressed until the
+    /// hub itself was reset. Whatever a failed attempt recorded is taken back, so a later
+    /// report of the reset's completion does not take the port for occupied. Running out of
+    /// addresses is not retried: another attempt cannot help it.
+    async fn enumerate_port_retrying<
+        D: Future<Output = ()>,
+        F: Fn(usize) -> D + 'static + Clone,
+    >(
+        &self,
+        hub_state: &HubState<HC>,
+        hub_address: u8,
+        port: u8,
+        mut state: u16,
+        delay_ms: &F,
+    ) -> Result<DeviceEvent, UsbError> {
+        let mut attempt = 0;
+        loop {
+            let result =
+                self.enumerate_port(hub_state, hub_address, port, state).await;
+            let Err(e) = result else { return result };
+            if hub_state
+                .topology
+                .borrow()
+                .child_at(hub_address, port)
+                .is_some()
+            {
+                hub_state
+                    .topology
+                    .borrow_mut()
+                    .device_disconnect(hub_address, port);
+            }
+            if e == UsbError::TooManyDevices || attempt >= ENUMERATION_RETRIES {
+                return Err(e);
+            }
+            attempt += 1;
+            delay_ms(ENUMERATION_RETRY_PAUSE_MS * attempt).await;
+            self.set_port_feature(hub_address, port, PORT_RESET).await?;
+            delay_ms(50).await;
+            let (now, _changes) =
+                self.get_hub_port_status(hub_address, port).await?;
+            if (now & 3) != 3 {
+                // gone, or the reset left it disabled: nothing to enumerate,
+                // and a disconnection is reported by its own change
+                return Ok(DeviceEvent::None);
+            }
+            state = now;
+        }
+    }
 }
+
+/// light_mk5: how many times a device that failed to enumerate on a hub port is reset and
+/// tried again, and the pause before the first retry, which grows by itself at each one.
+const ENUMERATION_RETRIES: usize = 3;
+const ENUMERATION_RETRY_PAUSE_MS: usize = 100;
 
 /// Create a [`UsbDevice`] object for testing purposes only
 ///

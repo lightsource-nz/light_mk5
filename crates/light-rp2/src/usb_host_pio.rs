@@ -34,6 +34,7 @@
 use core::cell::{Cell, UnsafeCell};
 use core::marker::PhantomData;
 use core::pin::Pin;
+use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::{Context, Poll};
 
 use cotton_usb_host::host_controller::{DataPhase, DeviceStatus, HostController, InterruptPacket, TransferExtras, TransferType, UsbError, UsbSpeed};
@@ -258,6 +259,65 @@ fn note_miss(bus: &PioUsbBus, token: u8, stats: &mut Stats) {
         }
 }
 
+/// The scope trigger, packed into one word so the transactions read it with a single load: the
+/// pin in the low byte, the device address (or `TRIGGER_ANY`) in the next, the mode and the
+/// enable above. Zero is off.
+static TRIGGER: AtomicU32 = AtomicU32::new(0);
+const TRIGGER_ON: u32 = 1 << 31;
+const TRIGGER_MISSES: u32 = 1 << 16;
+const TRIGGER_ANY: u8 = 0xFF;
+
+/// What the trigger asks of a transaction to `address`: the pin's mask, or 0 if the trigger is
+/// off or meant for another device, and whether it marks misses rather than every transaction.
+#[inline(always)]
+fn trigger_for(address: u8) -> (u32, bool) {
+        let t = TRIGGER.load(Ordering::Relaxed);
+        let wanted = ((t >> 8) & 0xFF) as u8;
+        if t & TRIGGER_ON == 0 || (wanted != TRIGGER_ANY && wanted != address) {
+                return (0, false);
+        }
+        (1 << (t & 0x1F), t & TRIGGER_MISSES != 0)
+}
+
+/// Drive the trigger pin: a mask of 0 changes no pin.
+#[inline(always)]
+fn trigger_pin(mask: u32, high: bool) {
+        let sio = unsafe { &*pac::SIO::ptr() };
+        if high {
+                sio.gpio_out_set().write(|w| unsafe { w.bits(mask) });
+        } else {
+                sio.gpio_out_clr().write(|w| unsafe { w.bits(mask) });
+        }
+}
+
+/// The trigger at a transaction's start: raised for every transaction, or -- marking misses --
+/// lowered, which ends the pulse the device's last miss raised.
+#[inline(always)]
+fn trigger_start(mask: u32, misses: bool) {
+        trigger_pin(mask, !misses);
+}
+
+/// The trigger at a transaction's end: lowered for every transaction, or raised on a miss and
+/// left up until the next transaction to the device or the next frame, whichever is first -- a
+/// pulse long enough for any scope to see, and never one stuck high by a device that has gone.
+#[inline(always)]
+fn trigger_end(mask: u32, misses: bool, missed: bool) {
+        if !misses {
+                trigger_pin(mask, false);
+        } else if missed {
+                trigger_pin(mask, true);
+        }
+}
+
+/// The trigger at a frame's start: a miss's pulse ends here at the latest.
+#[inline(always)]
+fn trigger_frame() {
+        let t = TRIGGER.load(Ordering::Relaxed);
+        if t & (TRIGGER_ON | TRIGGER_MISSES) == TRIGGER_ON | TRIGGER_MISSES {
+                trigger_pin(1 << (t & 0x1F), false);
+        }
+}
+
 struct Engine {
         bus: Option<PioUsbBus>,
         root: Root,
@@ -385,6 +445,7 @@ fn count_busy(e: &mut Engine, us: u32) {
 fn frame(e: &mut Engine) {
         let Engine { bus, root, slots, stats, .. } = e;
         let Some(bus) = bus.as_mut() else { return };
+        trigger_frame();
         if root.connected {
                 if !root.suspended && !connection_check(bus, root, slots, stats) {
                         return;
@@ -562,6 +623,8 @@ fn publish_pipe_packet(slot: &mut Slot, stats: &mut Stats) {
 #[inline(never)]
 fn in_transaction(bus: &mut PioUsbBus, slot: &mut Slot, stats: &mut Stats) {
         let expect = if slot.data_id == 1 { PID_DATA1 } else { PID_DATA0 };
+        let (trigger, misses) = trigger_for(slot.address);
+        trigger_start(trigger, misses);
         bus.prepare_receive();
         bus.send_token(PID_IN, slot.address, slot.endpoint);
         bus.start_receive();
@@ -623,6 +686,7 @@ fn in_transaction(bus: &mut PioUsbBus, slot: &mut Slot, stats: &mut Stats) {
                 slot.failed = 0;
                 stats.answered = stats.answered.wrapping_add(1);
         }
+        trigger_end(trigger, misses, !sound);
         bus.end_receive();
 }
 
@@ -630,6 +694,8 @@ fn in_transaction(bus: &mut PioUsbBus, slot: &mut Slot, stats: &mut Stats) {
 #[inline(never)]
 fn out_transaction(bus: &mut PioUsbBus, slot: &mut Slot, stats: &mut Stats) {
         let n = transaction_len(slot);
+        let (trigger, misses) = trigger_for(slot.address);
+        trigger_start(trigger, misses);
         bus.prepare_receive();
         bus.send_token(PID_OUT, slot.address, slot.endpoint);
         bus.send(&slot.encoded[..usize::from(slot.encoded_len)]);
@@ -654,12 +720,15 @@ fn out_transaction(bus: &mut PioUsbBus, slot: &mut Slot, stats: &mut Stats) {
                 slot.failed = 0;
                 stats.answered = stats.answered.wrapping_add(1);
         }
+        trigger_end(trigger, misses, !sound);
         bus.end_receive();
 }
 
 #[unsafe(link_section = ".time_critical.light_usb_pio_setup")]
 #[inline(never)]
 fn setup_transaction(bus: &mut PioUsbBus, slot: &mut Slot, stats: &mut Stats) {
+        let (trigger, misses) = trigger_for(slot.address);
+        trigger_start(trigger, misses);
         bus.prepare_receive();
         bus.send_token(PID_SETUP, slot.address, 0);
         bus.send(&slot.encoded[..usize::from(slot.encoded_len)]);
@@ -678,6 +747,7 @@ fn setup_transaction(bus: &mut PioUsbBus, slot: &mut Slot, stats: &mut Stats) {
                         complete(slot, Outcome::Error, stats);
                 }
         }
+        trigger_end(trigger, misses, handshake != PID_ACK);
         bus.end_receive();
 }
 
@@ -966,6 +1036,27 @@ impl PioHostController {
                         }
                         s
                 })
+        }
+
+        /// Mark transactions on a pin, for an oscilloscope to trigger on: high for the length of
+        /// every transaction to the device at `address` (or to every device, for `None`), or --
+        /// with `misses` -- raised when one goes unanswered and held until the next or the next
+        /// frame, so a
+        /// capture with its trigger point late on the screen shows what the device did instead
+        /// of answering. `None` for `pin` stops it, leaving the pin where it was.
+        ///
+        /// The pin must already be a SIO output, driven low, and in the first bank (below 32);
+        /// the engine only sets and clears it, which costs a store at each end of a transaction.
+        pub fn set_trigger(pin: Option<usize>, address: Option<u8>, misses: bool) {
+                let word = match pin {
+                        Some(p) => {
+                                assert!(p < 32, "the trigger pin is in the first bank");
+                                let a = address.unwrap_or(TRIGGER_ANY);
+                                TRIGGER_ON | if misses { TRIGGER_MISSES } else { 0 } | (u32::from(a) << 8) | p as u32
+                        }
+                        None => 0,
+                };
+                TRIGGER.store(word, Ordering::Relaxed);
         }
 
         /// The frame number, as the bus carries it.
