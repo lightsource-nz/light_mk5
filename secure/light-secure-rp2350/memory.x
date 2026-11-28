@@ -8,7 +8,8 @@
 MEMORY {
     FLASH : ORIGIN = 0x10000000, LENGTH = 0xf000
     NSC   : ORIGIN = 0x1000f000, LENGTH = 0x1000
-    RAM   : ORIGIN = 0x20000000, LENGTH = 0x40000
+    /* the top 4 KB is left out: the fault record that has to survive a reboot (src/main.rs) */
+    RAM   : ORIGIN = 0x20000000, LENGTH = 0x3f000
 }
 
 /* The IMAGE_DEF the boot ROM looks for in the first 4 KB. */

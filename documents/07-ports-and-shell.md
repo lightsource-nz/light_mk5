@@ -788,10 +788,27 @@ ROM refuses that unless it is signed.
   software spin locks need it, and a write to it from the Non-secure world would be ignored.
 - **A refused access ends the boot and is reported on the next one.** An attribution fault, or a bus
   error from a block the application can address but is not granted, enters the monitor. The
-  monitor records the kind, the status, the PC and the address in watchdog scratch registers 0–3,
-  which survive the reboot (the boot ROM keeps 4–7), and reboots. The application reads the record
-  back at start-up and logs it. After three in a row the monitor reboots into BOOTSEL instead, so a
-  board that faults at start-up still takes new firmware. The monitor has no console of its own.
+  monitor records the kind, the status, the PC and the address in the top 4 KB of its own RAM,
+  which its link leaves out and nothing on the way back through a reboot touches, and then reboots.
+  **Not the watchdog's scratch registers**, which look made for it: the boot ROM keeps four of
+  them, and its reboot routine stores the reboot's own parameters in two more. A record kept there
+  arrived with its kind intact and its PC and address zero. The application reads the record back
+  at start-up, which clears it, and repeats it on every `stats` until the next boot. Said only at
+  start-up it would be said to nobody, since no host is listening yet. After three in a row the
+  monitor reboots into BOOTSEL instead, so a board that faults at start-up still takes new
+  firmware. The monitor has no console of its own.
+- **The wall is tested on the board, not assumed** (mk5, measured). A console probe (`isolation`
+  in the reference application) asks the monitor, through the same calls the port makes, for
+  eight things it must refuse, beside one it must grant:
+  - reading the bootloader's sector, and the running slot;
+  - erasing either of those;
+  - programming the update slot from a buffer in the monitor's RAM;
+  - rebooting into the running slot as an update;
+  - resetting the system PLL;
+  - starting core 1 a second time.
+
+  All eight were refused and the grant made. Its read of the monitor's RAM ended the boot, and the
+  next boot reported an attribution fault at that address, from the probe's own instruction.
 - **For bring-up, a black box in flash** (`FAULT_LOG <offset>` to `light_add_secure_monitor`, a
   sector outside every partition). Each boot the monitor ends on core 0 also writes one page there:
   the record, the fault registers whole, the start-up stage reached and the top of the faulting
@@ -799,8 +816,8 @@ ROM refuses that unless it is signed.
   before its console comes up needs. A BOOTSEL request from core 0 is recorded too, because that is
   where a panic on a device-role board ends. Core 1 is stopped through the power manager around the
   write, for the reason the port parks it (above). Core 0 cannot be stopped that way, since released
-  it would boot the chip again under the reboot, so a boot core 1 ends leaves only the scratch
-  record. A product leaves it unset.
+  it would boot the chip again under the reboot, so a boot core 1 ends leaves only the RAM record.
+  A product leaves it unset: the reference board's image has it in its debug build only.
 - **The BOOTSEL button reads as never pressed.** It shares the flash chip-select, and floating that
   from the Non-secure world is what the split exists to prevent.
 

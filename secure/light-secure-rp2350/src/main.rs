@@ -302,9 +302,24 @@ fn launch_core1(entry: u32, sp: u32, vtor: u32) -> i32 {
 // ---------------------------------------------------------------------------------------------
 // Faults
 //
-//   Recorded in WATCHDOG SCRATCH0..3, which survive the reboot that follows (the ROM keeps 4..7
-// for itself): a magic with the run of consecutive faults in its low byte, the kind, the faulting
-// PC, and the address. The application reads them back with light_shell_secure_fault().
+//   Recorded in the top 4 KB of the monitor's RAM, which memory.x keeps out of the link and which
+// nothing on the way back through a reboot touches (the boot ROM works in the USB controller's
+// memory, the bootloader at the bottom of SRAM): a magic with the run of consecutive faults in its
+// low byte, the kind with the status above it, the faulting PC, and the address. The application
+// reads them back with light_shell_secure_fault().
+//
+//   NOT THE WATCHDOG'S SCRATCH REGISTERS, which look made for it and are not: the boot ROM keeps
+// 4..7 for itself, and its reboot routine stores the reboot's own parameters in 2 and 3 -- a record
+// kept there arrived on the next boot with its kind intact and its PC and address zero.
+const FAULT_RECORD: *mut [u32; 4] = 0x2003_f000 as *mut [u32; 4];
+
+fn record() -> [u32; 4] {
+        unsafe { FAULT_RECORD.read_volatile() }
+}
+
+fn set_record(r: [u32; 4]) {
+        unsafe { FAULT_RECORD.write_volatile(r) }
+}
 
 const FAULT_MAGIC: u32 = 0x5ecf_a000;
 const FAULT_SECURE: u32 = 1; // a SecureFault: the attribution unit refused an access
@@ -377,7 +392,7 @@ fn black_box(run: u32, kind: u32, pc: u32, address: u32, ctx: Context) {
                 rd(SAU_SFSR),
                 rd(SAU_SFAR),
                 rd(SCB_BFAR),
-                rd(WATCHDOG + 0x0c),
+                record()[0],
         ]);
         //   the stack it faulted on, where that is memory either world owns
         if (0x2000_0000..NS_RAM_END - 192).contains(&ctx.sp) {
@@ -395,12 +410,9 @@ fn black_box(run: u32, kind: u32, pc: u32, address: u32, ctx: Context) {
 }
 
 fn halt(kind: u32, pc: u32, status: u32, address: u32, ctx: Context) -> ! {
-        let previous = rd(WATCHDOG + 0x0c);
+        let previous = record()[0];
         let run = if previous & 0xffff_ff00 == FAULT_MAGIC { (previous & 0xff) + 1 } else { 1 };
-        wr(WATCHDOG + 0x0c, FAULT_MAGIC | run.min(0xff));
-        wr(WATCHDOG + 0x10, kind | (status << 8));
-        wr(WATCHDOG + 0x14, pc);
-        wr(WATCHDOG + 0x18, address);
+        set_record([FAULT_MAGIC | run.min(0xff), kind | (status << 8), pc, address]);
         black_box(run, kind, pc, address, ctx);
         let how = if run >= FAULT_LIMIT || kind == FAULT_MONITOR { rom::REBOOT_BOOTSEL } else { rom::REBOOT_NORMAL };
         rom::reboot(how | rom::REBOOT_NO_RETURN_ON_SUCCESS, 10, 0, 0);
@@ -616,15 +628,15 @@ pub extern "cmse-nonsecure-entry" fn light_shell_reset_to_bootsel() {
 /// the run of faults it was part of as the answer, or 0. Reading it clears it.
 #[unsafe(no_mangle)]
 pub extern "cmse-nonsecure-entry" fn light_shell_secure_fault(record: *mut u32) -> u32 {
-        let magic = rd(WATCHDOG + 0x0c);
-        if magic & 0xffff_ff00 != FAULT_MAGIC {
+        let r = self::record();
+        if r[0] & 0xffff_ff00 != FAULT_MAGIC {
                 return 0;
         }
         if !record.is_null() && ns_buffer(record as u32, 12, true) {
                 for i in 0..3 {
-                        unsafe { record.add(i).write_volatile(rd(WATCHDOG + 0x10 + 4 * i as u32)) };
+                        unsafe { record.add(i).write_volatile(r[1 + i]) };
                 }
         }
-        wr(WATCHDOG + 0x0c, 0);
-        magic & 0xff
+        set_record([0; 4]);
+        r[0] & 0xff
 }

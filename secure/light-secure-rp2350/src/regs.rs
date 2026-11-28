@@ -3,7 +3,6 @@
 
 pub const RESETS: u32 = 0x4002_0000;
 pub const ACCESSCTRL: u32 = 0x4006_0000;
-pub const WATCHDOG: u32 = 0x400d_8000;
 pub const PSM: u32 = 0x4001_8000;
 pub const SYSINFO: u32 = 0x4000_0000;
 pub const DMA: u32 = 0x5000_0000;
