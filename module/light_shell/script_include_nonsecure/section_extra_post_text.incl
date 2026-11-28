@@ -1,0 +1,11 @@
+/*  The Secure monitor's image, at the start of the slot: its vector table at 0x10000000 is the one
+ *  the boot ROM enters, and its IMAGE_DEF in the first 4 KB is the block the platform's sealing
+ *  finds and signs. The application's own start block is turned off (LightTrustZone.cmake), so
+ *  this is the only one.
+ */
+SECTIONS
+{
+    .light_secure_monitor : {
+        KEEP(*(.light_secure_monitor))
+    } > SECURE_MONITOR
+}

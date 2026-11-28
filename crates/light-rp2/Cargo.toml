@@ -38,6 +38,10 @@ usb-console = ["usb-device", "dep:usbd-serial"]
 # to this chip, so it is its own crate above `light_core::hal::RadioBus` (see light-cyw43) and a
 # board links it beside this one. A board without a radio leaves this off and links neither
 wifi = ["dep:embassy-time-driver"]
+#   THE APPLICATION RUNS NON-SECURE, in a TrustZone image (cmake/LightTrustZone.cmake): the Secure
+# monitor owns the reset controller and the chip's identity registers, so the two places this
+# crate reads or writes them ask the monitor instead. An RP2350 feature; the shell ABI is unchanged
+nonsecure = ["rp2350"]
 
 [dependencies]
 light-core = { path = "../light-core" }

@@ -205,6 +205,14 @@ between them.
   block is shared with the boot ROM, which staging calls between every page. Measured on the
   reference part over USB: a 161 KiB image at about 50 KiB/s, staged, read back and started in 15
   seconds, of which the erase is most.
+- **On a part with TrustZone, the updater can be denied the running image** (mk5 decision). A
+  TrustZone image ([07-ports-and-shell.md](07-ports-and-shell.md)) puts a Secure monitor at the
+  start of each slot and runs the application Non-secure. The staging calls above become the
+  monitor's, and it checks every one: erase and write only inside the slot that is not running,
+  reboot only into that slot, commit with scratch of its own. Signature verification already stops
+  an application from booting an image that was not signed. The monitor also stops it from
+  destroying the image it runs from, the bootloader or the flash map, so a flaw in the part of the
+  firmware that talks to the world cannot brick the device either.
 - **Making a device secure is irreversible and belongs to manufacture.** Writing the key hash and
   enabling verification cannot be undone; a development board is either left open or given the
   development key, and no bench procedure writes one-time memory.

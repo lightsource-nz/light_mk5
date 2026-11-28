@@ -373,6 +373,35 @@ fall back to the previous image uses three more things, all RP2350-only:
 The contract — what is signed, when it is verified, how probation ends — is
 [11-secure-boot-and-update.md](../documents/11-secure-boot-and-update.md).
 
+### The application Non-secure, under the Secure monitor
+
+On the RP2350's Arm cores a signed image can also be a **TrustZone image**. The framework's Secure
+monitor sits at the start of the slot and owns the clocks, the flash, OTP and the boot ROM. Your
+application, shell and all, runs Non-secure after it, so a flaw in the code that talks to the world
+cannot rewrite the firmware or reach OTP. Give the board a second module beside its usual one:
+
+```cmake
+include(${LIGHT_PATH}/cmake/LightTrustZone.cmake)     # in the top-level CMakeLists, with the others
+
+# module/myboard_tz/CMakeLists.txt
+light_add_secure_monitor(myboard_monitor SYS_HZ 150000000 PLL_SYS_VCO_HZ 1500000000
+        PLL_SYS_POSTDIV1 5 PLL_SYS_POSTDIV2 2)
+light_trustzone_image(myboard_tz MONITOR myboard_monitor)
+light_seal_image(myboard_tz VERSION ${PROJECT_VERSION})
+light_shell_configure(myboard_tz)
+```
+
+- **Order matters:** call `light_trustzone_image`, then `light_seal_image`, then
+  `light_shell_configure`.
+- **The clock:** the monitor brings the clocks up in place of the SDK's runtime, so pass it the
+  numbers the board would give the SDK. Pass the same numbers to the executable as well.
+- **The port:** build the instantiation crate with `light-rp2`'s `nonsecure` feature.
+- **Faults:** log `light_rp2::shell::secure_fault()` at start-up. An access the application is
+  refused ends the boot, and this is how the next boot tells you what it was.
+
+The monitor builds with a pinned nightly Rust in its own directory; nothing else in your build
+changes toolchain. The contract is in [07-ports-and-shell.md](../documents/07-ports-and-shell.md).
+
 ## CI
 
 The framework publishes two **reusable workflows** that check your project out beside

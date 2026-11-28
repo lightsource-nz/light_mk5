@@ -213,6 +213,13 @@ in only that firmware's one port) — the shape Corrosion uses.
   host fails under the build environment (w64devkit's gcc has no `libgcc_eh.a`, and cargo does not
   apply target rustflags to build scripts under `--target`).
 - `scripts/light-tools.ps1` puts `~/.cargo/bin` on PATH for a shell that lacks it.
+- **One crate is built with a nightly compiler: the Secure monitor of a TrustZone image**
+  (`secure/light-secure-rp2350`, see [07-ports-and-shell.md](07-ports-and-shell.md)). Its TrustZone
+  ABIs are not stable. It is a workspace of its own whose `rust-toolchain.toml` pins a dated MSVC-host
+  nightly (`nightly-<date>-x86_64-pc-windows-msvc`, host triple included, because a bare dated
+  channel resolves to the machine's default host). CMake builds it from its own directory with
+  `RUSTUP_AUTO_INSTALL=0` and the surrounding build's toolchain overrides cleared. Every other crate
+  stays on stable.
 
 ## Versioning and releases
 

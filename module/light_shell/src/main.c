@@ -13,12 +13,21 @@
 // Rust's too. What stays here is what only the SDK can do -- boot, clocks, multicore launch, the
 // bootrom (entering BOOTSEL, reading the BOOTSEL button), the SDK's own panic hook (which hands
 // its message to the Rust relay), and the hard-fault handler.
+//
+// OR THE SHELL IS NON-SECURE (LIGHT_SHELL_NONSECURE, a TrustZone image -- see
+// cmake/LightTrustZone.cmake). Then the Secure monitor at the start of the image owns the clocks,
+// the boot ROM and the flash, and the functions below that call the ROM are not compiled here: the
+// monitor serves them under the same names, through its veneers, and the application calls them
+// exactly as it would have. What the shell still does is boot the SDK's runtime and both cores --
+// asking the monitor for the clock rates it set, and for core 1, which waits in the boot ROM on the
+// Secure side and so can only be started from there.
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
 
 #include <hardware/clocks.h>
 #include <hardware/structs/ioqspi.h>
+#include <hardware/structs/scb.h>
 #include <hardware/structs/sio.h>
 #include <hardware/sync.h>
 #include <boot/picobin.h>
@@ -41,6 +50,14 @@ extern void light_app_panic(const char *msg, size_t len) __attribute__((noreturn
 static volatile bool core1_ready = false;
 static struct light_shell_info info;
 
+#if LIGHT_SHELL_NONSECURE
+//   the monitor's (secure/light-secure-rp2350): the rates it brought the clocks up at, and core 1
+// started in this world, on this stack, with this vector table
+extern void light_shell_clocks(uint32_t *sys_hz, uint32_t *peri_hz);
+extern int light_shell_launch_core1(void (*entry)(void), uint32_t *sp, uint32_t vtor);
+//   the SDK's own per-core start-up, which its launcher would have run on core 1
+extern int core1_wrapper(int (*entry)(void), void *stack_base);
+#else
 //   enter the BOOTSEL bootloader through the bootrom, so a reflash needs no button. The Rust
 // console calls this when the host asks for it (the 1200-baud line coding), and a device-role
 // panic ends here
@@ -290,7 +307,16 @@ int light_shell_commit(uint8_t *scratch, uint32_t scratch_len)
         return -1;
 }
 #endif
+#endif // !LIGHT_SHELL_NONSECURE
 
+#if LIGHT_SHELL_NONSECURE
+//   the BOOTSEL button shares the flash chip-select, which is the monitor's: floating it from this
+// world is exactly what the split exists to prevent, so the button reads as never pressed
+bool light_shell_bootsel(void)
+{
+        return false;
+}
+#else
 bool light_shell_bootsel(void)
 {
         multicore_lockout_start_blocking();
@@ -298,6 +324,7 @@ bool light_shell_bootsel(void)
         multicore_lockout_end_blocking();
         return pressed;
 }
+#endif
 
 //   the SDK's own panics -- assertions, spinlock misuse -- installed as PICO_PANIC_FUNCTION:
 // formatted here, then handed to the Rust relay, which prints them over the console it owns and
@@ -381,7 +408,8 @@ static void core1_main(void)
 // size stays a measured one.
 #define LIGHT_CORE1_STACK_SIZE 0x2000
 #define STACK_PAINT 0xC1C1C1C1u
-static uint32_t core1_stack[LIGHT_CORE1_STACK_SIZE / sizeof(uint32_t)];
+//   doubleword-aligned: its top is the stack pointer a core starts on
+static uint32_t core1_stack[LIGHT_CORE1_STACK_SIZE / sizeof(uint32_t)] __attribute__((aligned(8)));
 
 //   how much of core 1's stack has never been touched: the painted words still standing from the
 // bottom of the array. The stack grows down from the top, so this is the headroom under the
@@ -399,21 +427,44 @@ size_t light_shell_core1_stack_size(void)
         return LIGHT_CORE1_STACK_SIZE;
 }
 
+#if LIGHT_SHELL_NONSECURE
+//   core 1's first instruction in this world: the SDK's per-core start-up, then the shell's
+static void core1_entry(void)
+{
+        core1_wrapper((int (*)(void)) core1_main, core1_stack);
+}
+#endif
+
 int main(void)
 {
+#if LIGHT_SHELL_NONSECURE
+        //   the runtime did not bring the clocks up -- it cannot reach them -- so it does not know
+        // their rates either; the monitor says, and the SDK is told too, for anything of its own
+        // that asks
+        light_shell_clocks(&info.clk_sys_hz, &info.clk_peri_hz);
+        clock_set_reported_hz(clk_sys, info.clk_sys_hz);
+        clock_set_reported_hz(clk_peri, info.clk_peri_hz);
+#else
         info.clk_sys_hz = clock_get_hz(clk_sys);
         info.clk_peri_hz = clock_get_hz(clk_peri);
+#endif
         for (size_t i = 0; i < LIGHT_CORE1_STACK_SIZE / sizeof(uint32_t); ++i)
                 core1_stack[i] = STACK_PAINT;
         //   core 1 first, so the console is running before the application's first log line.
-        // Reset before launch, or a warm restart of core 0 hangs in the FIFO handshake
+        // Reset before launch, or a warm restart of core 0 hangs in the FIFO handshake (the
+        // monitor resets it too, on its side of the same handshake)
+#if LIGHT_SHELL_NONSECURE
+        light_shell_launch_core1(core1_entry, core1_stack + LIGHT_CORE1_STACK_SIZE / sizeof(uint32_t), scb_hw->vtor);
+#else
         multicore_reset_core1();
         multicore_launch_core1_with_stack(core1_main, core1_stack, sizeof(core1_stack));
+#endif
         while (!core1_ready)
                 tight_loop_contents();
         light_app_main(&info);
 }
 
+#if !LIGHT_SHELL_NONSECURE
 //   REBOOT ASKING ABOUT A PARTITION. The ROM's diagnostic word describes whatever partition it
 // was ASKED about, and the asking is done by the reboot that precedes the boot: this reboots the
 // normal way, naming the partition whose fate the next boot should report. Never returns when it
@@ -427,3 +478,4 @@ int light_shell_reboot_diagnosing(uint32_t partition)
         return -1;
 #endif
 }
+#endif

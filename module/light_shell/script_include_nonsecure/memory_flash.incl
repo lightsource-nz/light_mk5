@@ -1,0 +1,17 @@
+/*  THE NON-SECURE APPLICATION'S FLASH, replacing the platform's single FLASH region for a TrustZone
+ *  image (cmake/LightTrustZone.cmake).
+ *
+ *    The image is one slot of the flash map, seen from 0x10000000. Its first 64 KB is the Secure
+ *  monitor -- linked into this executable as a blob, so that the image is one ELF the platform's
+ *  own sealing signs whole -- and the application starts after it, with its vector table at the
+ *  start of FLASH, which is where the monitor looks for it. The slot is a megabyte, and the window
+ *  shows nothing past it.
+ *
+ *    The numbers are the monitor's (secure/light-secure-rp2350/src/layout.rs); the two change
+ *  together.
+ */
+MEMORY
+{
+    SECURE_MONITOR(rx) : ORIGIN = 0x10000000, LENGTH = 64k
+    FLASH(rx) : ORIGIN = 0x10010000, LENGTH = 1024k - 64k
+}

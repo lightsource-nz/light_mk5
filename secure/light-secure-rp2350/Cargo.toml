@@ -1,0 +1,32 @@
+#   THE SECURE MONITOR, in a workspace of its own. It is the one crate in the framework built with a
+# nightly compiler -- the TrustZone entry and call ABIs it is made of are not stable -- so it is
+# kept out of both other workspaces, which stay on the stable toolchain. rust-toolchain.toml
+# beside this file pins the nightly; nothing else picks it up.
+#
+#   It is built by the CMake helper in cmake/LightTrustZone.cmake, never by Corrosion, and its
+# output is two files: the image (linked into the Non-secure executable at the start of flash)
+# and the import library the Non-secure link resolves the monitor's entry points from.
+[workspace]
+resolver = "2"
+
+[package]
+name = "light-secure-rp2350"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "The RP2350's Secure monitor: owns the clocks, flash, OTP and boot ROM, hands the rest of the chip to the Non-secure application, and serves the shell's privileged calls through SG veneers"
+
+[dependencies]
+cortex-m-rt = "0.7.5"
+
+[profile.release]
+opt-level = "s"
+debug = true
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+opt-level = "s"
+debug = true
+panic = "abort"

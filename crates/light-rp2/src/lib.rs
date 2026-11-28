@@ -108,6 +108,25 @@ pub fn now_us() -> u64 {
         }
 }
 
+/// The chip's revision, from its identity register -- or, Non-secure, from the monitor, which owns
+/// that register.
+#[cfg(feature = "rp2350")]
+pub fn chip_revision() -> u32 {
+        #[cfg(feature = "nonsecure")]
+        {
+                unsafe extern "C" {
+                        fn light_shell_chip_revision() -> u32;
+                }
+                // SAFETY: the monitor's call, which reads one register
+                unsafe { light_shell_chip_revision() }
+        }
+        #[cfg(not(feature = "nonsecure"))]
+        {
+                // SAFETY: a read-only register
+                unsafe { &*pac::SYSINFO::ptr() }.chip_id().read().revision().bits().into()
+        }
+}
+
 /// The system timer as a [`Clock`].
 #[derive(Clone, Copy, Default)]
 pub struct SysClock;
@@ -140,19 +159,43 @@ impl Idle for Breathe {
 /// that core is configuring is back in reset under it: a bus fault on its first register read,
 /// and with the fault handler in flash, a locked core. It showed as the console dying in the
 /// first second, one boot in a few.
+///
+/// NON-SECURE, THE RESET CONTROLLER IS THE MONITOR'S. It releases or cycles the blocks the
+/// application owns and refuses any other, and it wants the bits rather than field writers -- so
+/// the writers are run against a copy of the register in RAM to find out which bits they name.
 pub(crate) fn reset_cycle<S, C, D>(pulse: bool, set: S, clear: C, done: D)
 where
         S: FnOnce(&mut pac::resets::reset::W) -> &mut pac::resets::reset::W,
         C: FnOnce(&mut pac::resets::reset::W) -> &mut pac::resets::reset::W,
         D: Fn(&pac::resets::reset_done::R) -> bool,
 {
-        // SAFETY: the reset block's registers, under the cross-core lock every port path shares
-        let resets = unsafe { &*pac::RESETS::ptr() };
-        critical_section::with(|_| {
-                if pulse {
-                        resets.reset().modify(|_, w| set(w));
+        #[cfg(feature = "nonsecure")]
+        {
+                unsafe extern "C" {
+                        fn light_shell_reset_blocks(mask: u32, pulse: bool) -> i32;
                 }
-                resets.reset().modify(|_, w| clear(w));
-        });
-        while !done(&resets.reset_done().read()) {}
+                let _ = (set, done);
+                let mut copy = [0u32; 4];
+                // SAFETY: the register block's layout over a RAM array of at least its size, used
+                // only to evaluate the field writers
+                let regs = unsafe { &*(copy.as_mut_ptr() as *const pac::resets::RegisterBlock) };
+                regs.reset().write(|w| unsafe { w.bits(u32::MAX) });
+                regs.reset().modify(|_, w| clear(w));
+                let mask = !regs.reset().read().bits();
+                // SAFETY: the monitor's call; it checks the bits are the application's
+                let rc = unsafe { light_shell_reset_blocks(mask, pulse) };
+                assert!(rc == 0, "the Secure monitor refused to reset blocks {mask:#x}");
+        }
+        #[cfg(not(feature = "nonsecure"))]
+        {
+                // SAFETY: the reset block's registers, under the cross-core lock every port path shares
+                let resets = unsafe { &*pac::RESETS::ptr() };
+                critical_section::with(|_| {
+                        if pulse {
+                                resets.reset().modify(|_, w| set(w));
+                        }
+                        resets.reset().modify(|_, w| clear(w));
+                });
+                while !done(&resets.reset_done().read()) {}
+        }
 }

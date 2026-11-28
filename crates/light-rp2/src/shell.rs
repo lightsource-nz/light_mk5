@@ -416,6 +416,61 @@ pub fn boot_info() -> Option<BootInfo> {
         })
 }
 
+/// What ended the previous boot, where the Secure monitor ended it: an access the application
+/// made to something it does not own. The monitor records it and reboots (into BOOTSEL after
+/// `run` reaches three), and this is the only way it is ever reported, because the monitor has no
+/// console of its own.
+#[cfg(feature = "nonsecure")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SecureFault {
+        /// How many boots in a row ended this way.
+        pub run: u32,
+        pub kind: SecureFaultKind,
+        /// The fault status: SFSR for an attribution fault; for a bus error, CFSR's low half (its
+        /// memory-management and bus bytes) with HFSR.FORCED as bit 16.
+        pub status: u32,
+        /// Where the application was.
+        pub pc: u32,
+        /// What it reached for: SFAR or BFAR, valid when the status says so.
+        pub address: u32,
+}
+
+#[cfg(feature = "nonsecure")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecureFaultKind {
+        /// The attribution unit refused it: Secure memory, or a peripheral the monitor keeps.
+        Attribution,
+        /// The bus refused it: a peripheral the application can address but is not granted.
+        Bus,
+        /// The monitor itself faulted.
+        Monitor,
+        /// The application's entry returned to the monitor.
+        Returned,
+        Unknown(u8),
+}
+
+/// The previous boot's Secure fault, once: reading it clears the record (and the run).
+#[cfg(feature = "nonsecure")]
+pub fn secure_fault() -> Option<SecureFault> {
+        unsafe extern "C" {
+                fn light_shell_secure_fault(record: *mut u32) -> u32;
+        }
+        let mut r = [0u32; 3];
+        // SAFETY: the monitor's call, which writes the three words
+        let run = unsafe { light_shell_secure_fault(r.as_mut_ptr()) };
+        if run == 0 {
+                return None;
+        }
+        let kind = match (r[0] & 0xff) as u8 {
+                1 => SecureFaultKind::Attribution,
+                2 => SecureFaultKind::Bus,
+                3 => SecureFaultKind::Monitor,
+                4 => SecureFaultKind::Returned,
+                k => SecureFaultKind::Unknown(k),
+        };
+        Some(SecureFault { run, kind, status: r[0] >> 8, pc: r[1], address: r[2] })
+}
+
 /// Reboot, asking the ROM to report on `partition` in the boot that follows: the diagnostic word
 /// describes whatever partition it was asked about, and the asking happens at the reboot rather
 /// than afterwards. Returns only on failure, with the ROM's error.

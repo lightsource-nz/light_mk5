@@ -71,6 +71,24 @@ function(light_seal_image TARGET)
         endif()
         _light_image_version("${S_VERSION}" major minor)
 
+        get_target_property(trustzone ${TARGET} LIGHT_TRUSTZONE)
+        if(trustzone)
+                #   A TRUSTZONE IMAGE'S ONLY START BLOCK IS THE MONITOR'S (LightTrustZone.cmake), so
+                # there is no block of the application's for the platform to stamp the version
+                # into at compile time. It goes on the block sealing adds instead -- the one the boot
+                # ROM reads -- and that block has no copy of the version to disagree with
+                if(DEFINED S_ENCRYPT)
+                        message(FATAL_ERROR "light_seal_image(${TARGET}): ENCRYPT is not supported for a TrustZone image -- an encrypted image runs from RAM, which the monitor's split does not describe")
+                endif()
+                set_property(TARGET ${TARGET} APPEND PROPERTY PICOTOOL_EXTRA_PROCESS_ARGS --major ${major} --minor ${minor})
+                if(DEFINED S_ROLLBACK)
+                        set_property(TARGET ${TARGET} APPEND PROPERTY PICOTOOL_EXTRA_PROCESS_ARGS --rollback ${S_ROLLBACK})
+                endif()
+                pico_sign_binary(${TARGET} "${S_SIGN}")
+                pico_package_uf2_output(${TARGET})
+                return()
+        endif()
+
         if(DEFINED S_ROLLBACK)
                 #   the rollback version is the oldest a device will accept afterwards: an image
                 # whose flaw is fixed cannot be presented again once a newer one has been bought

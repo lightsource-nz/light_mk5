@@ -140,12 +140,16 @@ belong to pico-sdk's runtime in the C shell. This crate wants only the register 
     committed to the device role (below).
 - `update` (RP2350 only) — `FlashSlot::inactive()`, the application slot that is not running, as a
   `light_core::hal::UpdateTarget`. Writes go through the boot ROM rather than the flash registers,
-  for three reasons that are each their own bug otherwise: the ROM checks the write against the
-  flash map's permissions, so one that strays outside the slot is refused rather than performed; it
-  addresses storage rather than the running image's window, which matters because the slot being
-  written is by definition the one that window does not cover; and it parks the other core, which
-  is not optional when storage cannot be read while it is being written and the other core is
-  running its code out of it.
+  for two reasons that are each their own bug otherwise: the ROM checks the write against the
+  flash map's permissions, so one that strays outside the slot is refused rather than performed;
+  and it addresses storage rather than the running image's window, which matters because the slot
+  being written is by definition the one that window does not cover. **The ROM does not park the
+  other core, so the port does**: every erase, program, read and the commit run inside the
+  platform's multicore lockout with this core's interrupts off. A fetch from flash by the other
+  core while a ROM routine holds the flash interface does not fault. It wedges the interface and
+  both cores with it, and the board sits with its console enumerated and silent. That went unseen
+  while the other core's loop happened to stay in the cache, and showed on the first build where it
+  did not (mk5, measured).
 - `sha256` (RP2350 only) — `Sha256Hw`, a `light_core::hal::Sha256` over the chip's accelerator.
   The block compresses; the driver does everything around it — gathering bytes into whole words,
   waiting for each write, and appending the standard padding. It is shared with the boot facility,
@@ -698,13 +702,120 @@ diagnosable fault rather than a silent corruption that happens to land somewhere
   into `light_shell_fault[core]` and hands the fact to the panic relay before halting, where a
   debugger can read it. The SDK's default handler breakpoints, which with no debugger attached is a
   second fault inside the first: a lockup that leaves nothing behind but a PC of `0xFFFFFFFE`.
-- **A hard fault records itself.** The shell's handler copies the stacked frame and the faulting core
-  into `light_shell_fault[core]` and hands the fact to the panic relay before halting, where a
-  debugger can read it. The SDK's default handler breakpoints, which with no debugger attached is a
-  second fault inside the first: a lockup that leaves nothing behind but a PC of `0xFFFFFFFE`.
 
 Neither role's build links **any SDK stdio or USB stack**: `pico_stdio_usb`, `pico_stdio_uart` and
 their knobs are absent, and no application supplies a `tusb_config.h`. pico-sdk is used as shipped.
+
+### A TrustZone image: the shell Non-secure, under a Secure monitor (RP2350 Arm)
+
+*mk5 decision; hardware-verified on the reference production board (crossfire, secure boot
+enforced). Verified there: boot through the bootloader and an A/B slot; the PIO USB host
+enumerating its hub; the console; and a wired update staged, started on probation and committed
+through the monitor.*
+
+**Responsibility.** On the RP2350's Arm cores an image can be **two programs in one signed slot**:
+the framework's Secure monitor (`secure/light-secure-rp2350`) at the start, and the whole of the
+application, shell included, running Non-secure after it. The monitor owns what decides what runs
+and how: the clock tree, the flash interface, OTP, the boot ROM, the watchdog, the power manager and
+the reset controller. Everything the application drives is its own: its pins, its peripherals, the
+DMA, the USB controller, the PIO blocks, its memory and every interrupt. The part of a firmware that
+parses what the outside world sends it, a USB host above all, is then fenced off from anything that
+could keep it there. It cannot rewrite the image it runs from, the bootloader or the flash map. It
+cannot reach OTP or the clocks. The most it can do is stage an image in the other slot, and the boot
+ROM refuses that unless it is signed.
+
+**Public surface.**
+- `light_add_secure_monitor(<name> [SYS_HZ … PLL_SYS_VCO_HZ … PLL_SYS_POSTDIV1 … PLL_SYS_POSTDIV2 …])`
+  (`cmake/LightTrustZone.cmake`) builds the monitor for a product's clock. The clock is the one
+  thing about a board the monitor is told, because it brings the clocks up in the application's
+  place. The four numbers are the ones a pico-sdk board gives its runtime.
+- `light_trustzone_image(<target> MONITOR <name>)` makes an executable the Non-secure half. A module
+  calls it, then `light_seal_image`, then `light_shell_configure`, in that order.
+- The shell ABI keeps its names. The functions above that call the boot ROM are not compiled into a
+  Non-secure shell (`LIGHT_SHELL_NONSECURE`). The monitor serves them under the same names through
+  its SG veneers, and the application calls them exactly as before. Five are added:
+  - `light_shell_clocks(sys*, peri*)`: the rates the monitor set;
+  - `light_shell_launch_core1(entry, sp, vtor)`: start core 1 in the application's world;
+  - `light_shell_reset_blocks(mask, pulse)`: reset or release blocks the application owns;
+  - `light_shell_chip_revision()`: the chip's revision;
+  - `light_shell_secure_fault(record*)`: the fault that ended the previous boot, if any.
+- `light-rp2`'s `nonsecure` feature routes the port's two uses of what the monitor keeps through
+  those calls: the reset controller (`reset_cycle`) and the chip's identity register
+  (`chip_revision`). `light_rp2::shell::secure_fault()` reads the fault record.
+
+**Behaviour and invariants.**
+- **One ELF, sealed like any other.** The monitor is built first and linked into the application as
+  a blob at the start of the slot, so its block is the image's block and the platform's sealing
+  signs both halves together. The boot ROM therefore verifies the application along with the
+  monitor. The A/B slots, the bootloader, the flash plan and the update path see an ordinary image.
+  The application's own start block is switched off, so the image's version goes onto the block
+  sealing adds.
+- **The split is fixed.**
+
+  | | Secure monitor | Non-secure application |
+  |---|---|---|
+  | flash (slot window) | `0x10000000`, 64 KB; its last 4 KB is the veneers, Non-secure callable | `0x10010000` to the end of the 1 MB slot |
+  | SRAM | SRAM0 to SRAM3 (256 KB) | SRAM4 to SRAM9 (264 KB) |
+  | attribution regions | none of its own | 7: veneers, flash, RAM, and the 4 peripheral ranges the chip interleaves with the monitor's |
+
+  The eighth region is the boot ROM's own, and it is left as the ROM set it. The access controller
+  repeats the split for every bus master, so the DMA, which is all Non-secure, cannot reach the
+  monitor's RAM or a block the monitor keeps.
+- **RAM is split between the two groups of four banks, never inside one.** The chip stripes SRAM0
+  to SRAM3 across the first 256 KB word by word, and SRAM4 to SRAM7 across the next 256 KB. A
+  single bank is every fourth word of its group, not a range of addresses. The first attempt gave
+  the monitor SRAM0 alone and the application then took a bus error on every fourth word of what it
+  believed was its own RAM, on its first store in `crt0`. So the monitor has the whole first group,
+  far more than it uses, and the application has the second group and the two scratch banks.
+- **Every request is checked before it is served.** A buffer must belong to the application at both
+  ends and must not change hands in between (the test `cmse_check_address_range` makes). Flash may be
+  erased or written only inside the slot that is not running, and read only there or in the data
+  region. A reboot into an update must name that slot. A reset request may name only the
+  application's own blocks. The commit borrows the monitor's scratch, never the application's,
+  which therefore cannot disturb the rewrite of the running image's sector.
+- **The application's runtime skips what it cannot do.** pico-sdk's start-up steps for the clocks,
+  the resets, the boot ROM's locks and the power manager are compiled out, because the monitor has
+  done them or they belong to it. The SDK is told the clock rates instead. The inter-core FIFO
+  interrupt is the Non-secure one. Core 1 waits in the boot ROM on the Secure side, so the monitor
+  starts it, sets up its half of the split and enters the application's entry, which runs the
+  SDK's per-core start-up as its launcher would.
+- **Interrupts are enabled in the Secure state before the application is entered, on each core.**
+  The boot ROM chains into an image with them disabled, and the platform's runtime re-enables them
+  in a per-core start-up step. Run Non-secure, that step clears only the Non-secure mask. The
+  Secure one, left set, masks every interrupt in both worlds. That was found on the board: the
+  application ran with its interrupt lines enabled and pending, and took none of them.
+- **The global exclusive monitor bit is set from the Secure side on both cores.** The runtime's
+  software spin locks need it, and a write to it from the Non-secure world would be ignored.
+- **A refused access ends the boot and is reported on the next one.** An attribution fault, or a bus
+  error from a block the application can address but is not granted, enters the monitor. The
+  monitor records the kind, the status, the PC and the address in watchdog scratch registers 0–3,
+  which survive the reboot (the boot ROM keeps 4–7), and reboots. The application reads the record
+  back at start-up and logs it. After three in a row the monitor reboots into BOOTSEL instead, so a
+  board that faults at start-up still takes new firmware. The monitor has no console of its own.
+- **For bring-up, a black box in flash** (`FAULT_LOG <offset>` to `light_add_secure_monitor`, a
+  sector outside every partition). Each boot the monitor ends on core 0 also writes one page there:
+  the record, the fault registers whole, the start-up stage reached and the top of the faulting
+  stack. It can be read from BOOTSEL with `picotool save -r`, which is what a board that faults
+  before its console comes up needs. A BOOTSEL request from core 0 is recorded too, because that is
+  where a panic on a device-role board ends. Core 1 is stopped through the power manager around the
+  write, for the reason the port parks it (above). Core 0 cannot be stopped that way, since released
+  it would boot the chip again under the reboot, so a boot core 1 ends leaves only the scratch
+  record. A product leaves it unset.
+- **The BOOTSEL button reads as never pressed.** It shares the flash chip-select, and floating that
+  from the Non-secure world is what the split exists to prevent.
+
+**Notable decisions and constraints.**
+- **The monitor is the one crate built with a nightly compiler.** The TrustZone entry and call ABIs
+  are not stable. Its directory pins the nightly and the build runs there, so nothing else picks it
+  up, and Corrosion, which builds with one toolchain, is not involved. See
+  [10-build-and-release.md](10-build-and-release.md).
+- **Soft-float in the Secure state.** The monitor does no floating point, so there is no Secure FP
+  context for the boundary to protect. The application keeps the FPU, the double coprocessor and the
+  GPIO coprocessor, all granted through NSACR.
+- **Not supported, for now:** encrypted images (they run from RAM, which the split does not
+  describe), and the Hazard3 cores (they have no TrustZone).
+- **The monitor's flash is readable by the application's DMA.** It holds no secrets, so the DMA's own
+  attribution regions are not used to hide it.
 
 ---
 

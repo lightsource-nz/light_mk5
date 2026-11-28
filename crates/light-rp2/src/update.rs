@@ -5,11 +5,18 @@
 //! of an update lives in `light-update`; this is the part that knows what a slot is on this part.
 //!
 //! WHY THE ROM AND NOT THE FLASH DIRECTLY. Its routines check the write against the flash map's
-//! permissions, so a write that strays outside the slot is refused rather than performed; they
+//! permissions, so a write that strays outside the slot is refused rather than performed; and they
 //! address storage rather than the running image's window, which matters because the slot being
-//! written is by definition the one that window does not cover; and they park the other core for
-//! the duration, which is not optional -- storage cannot be read while it is being written, and
-//! the other core is running its code out of it.
+//! written is by definition the one that window does not cover.
+//!
+//! THEY DO NOT PARK THE OTHER CORE, so every call here does: the other core runs its code out of
+//! the same flash, and a fetch that misses the cache while a routine has the flash interface
+//! wedges the interface and both cores with it -- no fault, no reboot, a board with its console
+//! enumerated and silent. It went unseen while the other core's loop happened to stay in the
+//! cache, and showed as soon as a build's did not. So each erase, program and read is bracketed
+//! by the platform's multicore lockout (the other core waits in RAM, as the shell's BOOTSEL read
+//! and the commit already have it do) with this core's interrupts off, since its handlers are in
+//! flash too.
 
 use light_core::hal::{UpdateError, UpdateTarget};
 
@@ -20,6 +27,20 @@ unsafe extern "C" {
         fn light_shell_flash_read(offset: u32, buf: *mut u8, len: u32) -> i32;
         fn light_shell_reboot_update(offset: u32) -> i32;
         fn light_shell_commit(scratch: *mut u8, scratch_len: u32) -> i32;
+        fn multicore_lockout_start_blocking();
+        fn multicore_lockout_end_blocking();
+}
+
+/// Run a flash routine with the other core parked in RAM and this core's interrupts off. The
+/// lockout comes first: taken inside the critical section, it could find the other core waiting
+/// on the same lock with its interrupts off, never answering.
+fn parked(f: impl FnOnce() -> i32) -> i32 {
+        // SAFETY: the platform's lockout pair, which the other core answers (the shell makes it a
+        // victim before launching it); balanced within this call
+        unsafe { multicore_lockout_start_blocking() };
+        let rc = critical_section::with(|_| f());
+        unsafe { multicore_lockout_end_blocking() };
+        rc
 }
 
 /// A block's first word, which is how an image says it is one.
@@ -148,7 +169,7 @@ impl FlashSlot {
                 let mut buf = [0xffu8; PAGE as usize];
                 let i = (item - page_at) as usize;
                 buf[i..i + 4].copy_from_slice(&word);
-                Self::rom(unsafe { light_shell_flash_program(self.offset + page_at, buf.as_ptr(), PAGE) })?;
+                Self::rom(parked(|| unsafe { light_shell_flash_program(self.offset + page_at, buf.as_ptr(), PAGE) }))?;
                 let mut back = [0u8; 4];
                 self.read(item, &mut back)?;
                 if back != word { Err(UpdateError::Corrupt) } else { Ok(()) }
@@ -165,7 +186,7 @@ impl UpdateTarget for FlashSlot {
         }
 
         fn erase(&mut self) -> Result<(), UpdateError> {
-                Self::rom(unsafe { light_shell_flash_erase(self.offset, self.size) })
+                Self::rom(parked(|| unsafe { light_shell_flash_erase(self.offset, self.size) }))
         }
 
         fn set_on_approval(&mut self, on: bool) -> Result<(), UpdateError> {
@@ -181,7 +202,7 @@ impl UpdateTarget for FlashSlot {
                 //   in the caller's buffer, which is the contract: what is left there is what the
                 // storage now holds, so the read-back still means something
                 let earlier = if self.on_approval { self.marker.mark(offset, page) } else { None };
-                Self::rom(unsafe { light_shell_flash_program(self.offset + offset, page.as_ptr(), page.len() as u32) })?;
+                Self::rom(parked(|| unsafe { light_shell_flash_program(self.offset + offset, page.as_ptr(), page.len() as u32) }))?;
                 match earlier {
                         Some(item) => self.withdraw(item),
                         None => Ok(()),
@@ -192,7 +213,7 @@ impl UpdateTarget for FlashSlot {
                 if offset + out.len() as u32 > self.size {
                         return Err(UpdateError::TooLarge);
                 }
-                Self::rom(unsafe { light_shell_flash_read(self.offset + offset, out.as_mut_ptr(), out.len() as u32) })
+                Self::rom(parked(|| unsafe { light_shell_flash_read(self.offset + offset, out.as_mut_ptr(), out.len() as u32) }))
         }
 
         fn accept(&mut self, len: u32) -> Result<(), UpdateError> {
@@ -269,8 +290,11 @@ pub const COMMIT_SCRATCH_WORDS: usize = 2048;
 /// before shortening it: this is a routine that answers success after destroying the image, if it
 /// is given less room than it needs. A shorter buffer is safe only where there is no mark to clear
 /// -- which is every board that never started an image on approval, and none that did.
+///
+/// The other core is parked for it, as for every flash routine here (see the module's note): the
+/// commit rewrites the sector of the image both cores are running.
 pub fn commit(scratch: &mut [u32]) -> Result<(), UpdateError> {
-        let rc = unsafe { light_shell_commit(scratch.as_mut_ptr().cast(), (scratch.len() * 4) as u32) };
+        let rc = parked(|| unsafe { light_shell_commit(scratch.as_mut_ptr().cast(), (scratch.len() * 4) as u32) });
         //   the code itself, because "it said yes" and "it did the thing" are different claims and
         // only one of them is observable from here
         light_core::debug!("commit: the boot facility answered {rc}");

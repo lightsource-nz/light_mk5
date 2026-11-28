@@ -283,8 +283,7 @@ impl PioUsbBus {
                 //   the transmitter and the edge detector run; the decoder is started per packet
                 pio.ctrl().modify(|_, w| unsafe { w.sm_enable().bits((1 << SM_TX) | (1 << SM_EOP)) });
 
-                let sysinfo = unsafe { &*pac::SYSINFO::ptr() };
-                let e9_workaround = u8::from(sysinfo.chip_id().read().revision().bits() <= 2);
+                let e9_workaround = u8::from(crate::chip_revision() <= 2);
 
                 Self { pin_dp, pin_dm, dma_ch, e9_workaround, rx: [0; RX_BUFFER], rx_started: 0, rx_count: 0, sends_cut_off: Cell::new(0), receives_cut_off: Cell::new(0) }
         }

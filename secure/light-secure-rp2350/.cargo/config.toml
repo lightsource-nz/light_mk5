@@ -1,0 +1,4 @@
+#   Soft-float, like the rest of the firmware: the monitor does no floating point, and with the
+# FPU left off in the Secure state there is no Secure FP context for the boundary to protect.
+[build]
+target = "thumbv8m.main-none-eabi"
