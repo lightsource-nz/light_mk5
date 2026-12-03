@@ -435,6 +435,45 @@ static void core1_entry(void)
 }
 #endif
 
+//   THE SDK'S CONNECT WAIT, KEPT. PICO_STDIO_USB_CONNECT_WAIT_TIMEOUT_MS is how a pico-sdk program
+// asks to hold at boot until a host opens the USB console -- milliseconds, negative for as long as
+// it takes, 0 (the default) not at all. The SDK applies it inside its USB stdio, which the shell
+// does not use, so the shell applies it here, with the same meaning and the same settling delay
+// after the connection, before the application starts: everything the application logs then
+// reaches the host that asked to see it. A board with a UART console as well needs it for that --
+// a UART cannot say whether anything is attached, so without the wait the boot's lines go to the
+// UART alone (light_rp2::shell).
+#ifndef PICO_STDIO_USB_CONNECT_WAIT_TIMEOUT_MS
+#define PICO_STDIO_USB_CONNECT_WAIT_TIMEOUT_MS 0
+#endif
+#ifndef PICO_STDIO_USB_POST_CONNECT_WAIT_DELAY_MS
+#define PICO_STDIO_USB_POST_CONNECT_WAIT_DELAY_MS 50
+#endif
+
+//   the console's (light_rp2::shell): whether a USB host has the console open -- always yes
+// where the board has no USB console
+extern bool light_shell_console_connected(void);
+
+static void wait_for_console(void)
+{
+#if PICO_STDIO_USB_CONNECT_WAIT_TIMEOUT_MS
+#if PICO_STDIO_USB_CONNECT_WAIT_TIMEOUT_MS > 0
+        absolute_time_t until = make_timeout_time_ms(PICO_STDIO_USB_CONNECT_WAIT_TIMEOUT_MS);
+#else
+        absolute_time_t until = at_the_end_of_time;
+#endif
+        do {
+                if (light_shell_console_connected()) {
+#if PICO_STDIO_USB_POST_CONNECT_WAIT_DELAY_MS != 0
+                        sleep_ms(PICO_STDIO_USB_POST_CONNECT_WAIT_DELAY_MS);
+#endif
+                        break;
+                }
+                sleep_ms(10);
+        } while (!time_reached(until));
+#endif
+}
+
 int main(void)
 {
 #if LIGHT_SHELL_NONSECURE
@@ -461,6 +500,7 @@ int main(void)
 #endif
         while (!core1_ready)
                 tight_loop_contents();
+        wait_for_console();
         light_app_main(&info);
 }
 

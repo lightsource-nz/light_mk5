@@ -660,16 +660,34 @@ diagnosable fault rather than a silent corruption that happens to land somewhere
 
 ### Behaviour and invariants
 
-- **Logging never blocks the loop.** A console write the CDC class has no room for — the host not
-  reading — **drops** the line rather than waiting. A blocking write there is a latent deadlock:
-  while core 1 waits for CDC TX space it is not polling the device, so the host's next transfer
-  times out. Dropping matches the log queue's own push-side policy. The UART, whose FIFO is shorter
+- **Logging never blocks the loop.** Core 1 never waits for CDC TX space: while it waited it would
+  not be polling the device, so the host's next transfer would time out. A line the CDC class takes
+  only part of — the host reading slowly — keeps its remainder, which is handed over on later passes,
+  and **no further record leaves the log queue until it has gone**. A slow host therefore backs up
+  into the queue, whose push side drops and counts what does not fit and reports the count in the
+  stream, rather than losing lines silently inside the CDC class. The UART, whose FIFO is shorter
   than a line, is waited for byte by byte with a bounded spin: a line costs the console core its
   wire time and no more, and a wedged transmitter costs a bounded spin, never a hang.
-- **Boot-time lines wait in the queue, not the loop.** The application starts as soon as core 1 is
-  running; there is no wait for a host to open the console. Lines logged before the host connects sit
-  in the bounded log queue and are drained when it does; beyond the queue's depth they are dropped, as
-  at any other time.
+- **Boot-time lines wait in the queue, not the loop.** Records leave the queue only while a
+  listener can take them. A USB host is listening once it has raised DTR on the port, and the CDC
+  class is written to only then: bytes handed to it earlier would be cleared by the enumeration's bus
+  reset or dropped past its store, with nothing counted. On a board whose only console is USB, lines
+  logged before the host connects therefore sit in the bounded queue and are drained when it does;
+  beyond the queue's depth they are dropped and counted, as at any other time. A UART cannot say
+  whether anything is attached, so it always counts as listening — and on a board with both
+  transports, the boot's lines go to the UART alone unless the application waits for the USB host.
+- **The boot can wait for the console: the platform's own setting, kept.** By default the application
+  starts as soon as core 1 is running. `PICO_STDIO_USB_CONNECT_WAIT_TIMEOUT_MS` — the pico-sdk's
+  setting for holding at boot until a host opens the USB console: milliseconds, negative for
+  indefinitely, 0 for no wait — is honoured by the shell in place of the SDK's USB stdio, which the
+  shell does not use. With it set, `main` waits after launching core 1 and before
+  `light_app_main`, polling `light_shell_console_connected` (exported by the port's console, and
+  always true where there is no USB console), then waits `PICO_STDIO_USB_POST_CONNECT_WAIT_DELAY_MS`
+  (default 50) as the SDK does. Either may be a compile definition of the executable, or a CMake
+  variable, which `light_shell_configure` forwards. Core 1 runs throughout, so the 1200-baud
+  reflash still works while the boot waits. An application on a board with a UART as well sets it
+  to see its boot on USB; an application that must run with no host attached sets it only for its
+  bench build.
 - **The 1200-baud trigger enters BOOTSEL.** When the host sets the CDC line coding to 1200 baud the
   console calls `light_shell_reset_to_bootsel`. This is how the flash script reflashes a board with
   no debug pads — open the console at 1200 baud, then write the UF2 to the volume that appears — so a

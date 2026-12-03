@@ -33,6 +33,14 @@ function(light_shell_configure TARGET)
                 # launch and its headroom reported on the console after boot (see src/main.c)
                 PICO_USE_STACK_GUARDS=0
         )
+        #   the SDK's connect wait, which its USB stdio would have read from these same CMake
+        # variables; the shell applies it instead (src/main.c). A target can also set either as a
+        # compile definition of its own
+        foreach(_setting PICO_STDIO_USB_CONNECT_WAIT_TIMEOUT_MS PICO_STDIO_USB_POST_CONNECT_WAIT_DELAY_MS)
+                if(DEFINED ${_setting})
+                        target_compile_definitions(${TARGET} PRIVATE ${_setting}=${${_setting}})
+                endif()
+        endforeach()
         #   the one linker fragment the shell replaces, by the platform's own mechanism for it
         # rather than by forking the whole memory map: a fork would have to be kept in step with
         # every change made upstream, and all that differs is two region declarations

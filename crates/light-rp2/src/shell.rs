@@ -228,6 +228,21 @@ pub fn panic_report(info: &core::panic::PanicInfo) -> ! {
 
 // --- the loop -------------------------------------------------------------------------------
 
+/// Whether a USB host has the console open (DTR raised), as of core 1's last pass.
+#[cfg(feature = "usb-console")]
+static CONSOLE_CONNECTED: AtomicBool = AtomicBool::new(false);
+
+/// For the shell's connect wait (`PICO_STDIO_USB_CONNECT_WAIT_TIMEOUT_MS`, the SDK's own setting,
+/// which the shell honours in place of the SDK's USB stdio): whether a USB host has opened the
+/// console. Without a USB console there is nothing to wait for, and the answer is yes.
+#[unsafe(no_mangle)]
+pub extern "C" fn light_shell_console_connected() -> bool {
+        #[cfg(feature = "usb-console")]
+        return CONSOLE_CONNECTED.load(Ordering::Acquire);
+        #[cfg(not(feature = "usb-console"))]
+        return true;
+}
+
 /// The console's transports, driven together each pass.
 struct Transports<'a> {
         uart: Option<Uart>,
@@ -235,6 +250,14 @@ struct Transports<'a> {
         serial: usbd_serial::SerialPort<'a, crate::usb::UsbBus, [u8; 128], [u8; 512]>,
         #[cfg(feature = "usb-console")]
         dev: usb_device::device::UsbDevice<'a, crate::usb::UsbBus>,
+        /// The log line the CDC class has not taken all of yet, and how much of it it has. No
+        /// further record leaves the log queue until this is gone, so a host that reads slowly
+        /// backs up into the queue -- which counts what it drops and says so -- rather than
+        /// losing lines silently here.
+        #[cfg(feature = "usb-console")]
+        pending: StackString<160>,
+        #[cfg(feature = "usb-console")]
+        pending_sent: usize,
         #[cfg(not(feature = "usb-console"))]
         _lt: core::marker::PhantomData<&'a ()>,
 }
@@ -255,17 +278,70 @@ impl Transports<'_> {
                         if self.serial.line_coding().data_rate() == RESET_BAUD {
                                 unsafe { light_shell_reset_to_bootsel() }
                         }
+                        let connected = self.serial.dtr();
+                        CONSOLE_CONNECTED.store(connected, Ordering::Release);
+                        if connected {
+                                self.send_pending();
+                        } else {
+                                // the host closed the port: nobody to finish the line for
+                                self.pending.len = 0;
+                                self.pending_sent = 0;
+                        }
                 }
         }
 
+        /// Hand the CDC class as much of the pending line as it has room for.
+        #[cfg(feature = "usb-console")]
+        fn send_pending(&mut self) {
+                while self.pending_sent < self.pending.len {
+                        match self.serial.write(&self.pending.as_bytes()[self.pending_sent..]) {
+                                Ok(n) => self.pending_sent += n,
+                                Err(_) => return,
+                        }
+                }
+                self.pending.len = 0;
+                self.pending_sent = 0;
+        }
+
         /// Whether anything is listening: a UART always might be; a USB host once it has raised
-        /// DTR on the port.
+        /// DTR on the port. A UART cannot say whether anything is on the other end, so on a board
+        /// with both, the boot's lines go to the UART alone unless the application waits for the
+        /// USB host first -- which the shell's connect wait is for.
         fn listening(&self) -> bool {
                 #[cfg(feature = "usb-console")]
                 if self.serial.dtr() {
                         return true;
                 }
                 self.uart.is_some()
+        }
+
+        /// Whether the next log record can be taken: someone is listening, and the last line has
+        /// gone. A record drained with no listener is lost -- the CDC class holds bytes written
+        /// before the host opens the port only until the enumeration's bus reset clears them, and
+        /// past its store it drops them uncounted -- so until then the record waits in the log
+        /// queue, where an overflow is at least counted and reported.
+        fn ready_for_line(&self) -> bool {
+                #[cfg(feature = "usb-console")]
+                if self.pending.len != 0 {
+                        return false;
+                }
+                self.listening()
+        }
+
+        /// A log line to every listening transport. The UART takes it whole; the CDC class takes
+        /// what it has room for and the rest is finished on later passes ([`Self::send_pending`]).
+        /// Only when [`Self::ready_for_line`].
+        fn write_line(&mut self, bytes: &[u8]) {
+                if let Some(u) = self.uart.as_mut() {
+                        let _ = u.write(bytes);
+                }
+                #[cfg(feature = "usb-console")]
+                if self.serial.dtr() {
+                        let n = bytes.len().min(self.pending.buf.len());
+                        self.pending.buf[..n].copy_from_slice(&bytes[..n]);
+                        self.pending.len = n;
+                        self.send_pending();
+                }
         }
 
         /// A line to every transport. One that has no room drops it -- never waited for.
@@ -326,14 +402,14 @@ pub fn core1_main(mut push: impl FnMut(u8), uart: Option<Uart>) -> ! {
                         .expect("descriptor strings")
                         .device_class(USB_CLASS_CDC)
                         .build();
-                Transports { uart, serial, dev }
+                Transports { uart, serial, dev, pending: StackString::new(), pending_sent: 0 }
         };
         #[cfg(not(feature = "usb-console"))]
         let mut t = Transports { uart, _lt: core::marker::PhantomData };
 
-        //   the stack headroom, once the boot's deepest paths have run and someone is listening
-        // (a line before that is dropped with the rest of the boot's): the number that sizes the
-        // shell's array, and the one thing this core cannot report about itself after the fact
+        //   the stack headroom, once the boot's deepest paths have run and someone is listening:
+        // the number that sizes the shell's array, and the one thing this core cannot report
+        // about itself after the fact
         const HEADROOM_REPORT_US: u64 = 3_000_000;
         let mut headroom_reported = false;
         loop {
@@ -344,12 +420,22 @@ pub fn core1_main(mut push: impl FnMut(u8), uart: Option<Uart>) -> ! {
                         let (free, total) = core1_stack_headroom();
                         light_core::info!("core 1: {} of {} stack bytes never touched", free, total);
                 }
-                // the log drain: a line a transport cannot take is dropped, never waited for
-                log::drain(4, |record| {
-                        let mut line = StackString::<160>::new();
-                        let _ = write!(line, "{record}\r\n");
-                        t.write(line.as_bytes());
-                });
+                //   the log drain, a record at a time and only while a listener can take it: until
+                // then records wait in the queue, so a boot's lines reach the host that opens the
+                // console after them
+                for _ in 0..4 {
+                        if !t.ready_for_line() {
+                                break;
+                        }
+                        let taken = log::drain(1, |record| {
+                                let mut line = StackString::<160>::new();
+                                let _ = write!(line, "{record}\r\n");
+                                t.write_line(line.as_bytes());
+                        });
+                        if taken == 0 {
+                                break;
+                        }
+                }
                 t.read_into(&mut push);
                 if PANIC_PENDING.load(Ordering::Acquire) && !PANIC_PRINTED.load(Ordering::Relaxed) {
                         let mut line = StackString::<300>::new();
