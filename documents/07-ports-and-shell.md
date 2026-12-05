@@ -265,6 +265,22 @@ one here, or the PIO host of the next section — and the MIDI layer is the same
   a guessed maximum), and the MIDI OUT writes go as bulk transfers. The mount log line records
   what the descriptor walk found — interface, endpoints, cable counts, packet size, endpoints
   seen — so an instrument that mounts but misbehaves can be read off the console.
+- **Each mounted instrument is written to by a future of its own.** The bus task keeps one writer
+  per slot beside the IN pipes and polls all of them every pass; a writer takes what the
+  application queued for its instrument, a packet's worth at a time, and gives the others their
+  turn after every write. A write that must wait — refused for a while by a busy instrument, or
+  left to the next frame — holds up only the next write to the same instrument, which must follow
+  it anyway, and never another instrument's writes or the reading of any input. Written one slot
+  after another, each write waited out before the next, that wait was where a forwarding board
+  saturated: the queue for one instrument overflowed while the task stood behind another's write.
+  The task's own waits on the bus (reading and setting a new instrument's configuration) keep
+  polling the writers, since on the native controller a write in flight holds the one pipe those
+  requests need. Unmounting an instrument drops its writer, cancelling a write in flight.
+- **An instrument's input is taken only when its queue has room for a whole packet.** With the
+  writes no longer pausing the task, input kept arriving while the application had not yet
+  collected what came before, and a packet that overran the queue lost its events. Left in the
+  pipe, it fills the pipe's ring, a full ring is not polled, and the instrument keeps its messages
+  until there is room — backpressure from the application's queue back to the device.
 - **The host's constructor pulses the controller's reset inside the port's critical section**, as
   every reset pulse in the port is (the two cores construct peripherals at the same moment).
 - **The control endpoint's completion flags are cleared only when a completion is consumed.**

@@ -79,10 +79,14 @@ pub const SLOTS: usize = 4;
 /// Mount events from the bus task to the application. Eight deep: a hub coming up mounts its
 /// instruments in one burst.
 static EVENTS: Mailbox<MidiEvent, 8> = Mailbox::new();
-const RX_MAILBOX: Mailbox<Packet, 64> = Mailbox::new();
+/// How many event packets each slot's incoming queue holds.
+const RX_DEPTH: usize = 64;
+/// The most event packets one IN packet carries: 64 bytes of four-byte events.
+const PACKET_EVENTS: usize = 16;
+const RX_MAILBOX: Mailbox<Packet, RX_DEPTH> = Mailbox::new();
 const TX_MAILBOX: Mailbox<Packet, 64> = Mailbox::new();
 /// Packets in from each slot's instrument, and packets the application wrote for it.
-static RX: [Mailbox<Packet, 64>; SLOTS] = [RX_MAILBOX; SLOTS];
+static RX: [Mailbox<Packet, RX_DEPTH>; SLOTS] = [RX_MAILBOX; SLOTS];
 static TX: [Mailbox<Packet, 64>; SLOTS] = [TX_MAILBOX; SLOTS];
 
 // --- the task: one type-erased future in .bss -----------------------------------------------------
@@ -224,13 +228,72 @@ fn no_pipes<S>(_open: &impl Fn(&cotton_usb_host::usb_bus::UsbDevice, u8, u16) ->
         [None, None, None, None]
 }
 
+/// Four empty writer slots of the type `start` returns, as `no_pipes` does for the pipes.
+fn no_writers<W>(_start: &impl Fn(usize, BulkOut, usize) -> W) -> [Option<W>; SLOTS] {
+        [None, None, None, None]
+}
+
+/// One instrument's writes, for as long as it is mounted: what the application queued for slot
+/// `idx`, up to `batch` bytes of events a write.
+///
+///   EACH INSTRUMENT IS WRITTEN TO ON ITS OWN. The bus task once wrote to the slots one after
+/// another and waited out each write before the next: a write that had to wait -- refused for a
+/// while by a busy instrument, or left to the next frame -- held up every other instrument's
+/// writes, and the reading of every instrument's input, until it went. Under a steady stream that
+/// waiting was where the board's limit was, and the application's queue for an instrument filled
+/// while the task stood behind another's. Now each mounted instrument has a future of its own,
+/// polled every pass beside the input pipes, and a write that waits holds up nothing but the
+/// next write to the same instrument -- which must wait for it anyway, in order.
+async fn write_slot(bus: &'static Bus, idx: usize, out: BulkOut, batch: usize) -> core::convert::Infallible {
+        let mut buf = [0u8; 64];
+        let batch = batch.min(buf.len());
+        loop {
+                let mut n = 0;
+                while n + 4 <= batch {
+                        match TX[idx].pop() {
+                                Some(p) => {
+                                        buf[n..n + 4].copy_from_slice(&p);
+                                        n += 4;
+                                }
+                                None => break,
+                        }
+                }
+                if n > 0 {
+                        if let Err(e) = bus.bulk_out_transfer(&out, &buf[..n], TransferType::FixedSize).await {
+                                light_core::warn!("usb: slot {} write failed: {}", idx, err_name(e));
+                        }
+                }
+                //   one write a pass, so that the first instrument polled cannot take the frame's
+                // room between frames from the others
+                yield_now().await;
+        }
+}
+
+/// Poll every mounted instrument's writer once. They never finish; each returns at its next
+/// wait.
+fn poll_writers<W: Future<Output = core::convert::Infallible>>(writers: &mut [Option<W>; SLOTS], cx: &mut Context<'_>) {
+        for w in writers.iter_mut().flatten() {
+                // SAFETY: the array is a local of the pinned bus task and is never moved; a writer
+                // leaves it only by being dropped in place
+                let _ = unsafe { Pin::new_unchecked(w) }.poll(cx);
+        }
+}
+
+/// Await `f` with the writers still polled beside it: the bus task's own waits -- reading and
+/// setting a configuration -- must not stop writes already in flight, which on the native
+/// controller hold the one pipe those requests need.
+async fn alongside<F: Future, W: Future<Output = core::convert::Infallible>>(f: F, writers: &mut [Option<W>; SLOTS]) -> F::Output {
+        let mut f = core::pin::pin!(f);
+        poll_fn(|cx| {
+                poll_writers(writers, cx);
+                f.as_mut().poll(cx)
+        })
+        .await
+}
+
 /// A mounted instrument.
 struct Slot {
         daddr: u8,
-        out: Option<BulkOut>,
-        /// How many bytes of event packets one write to it may carry: its OUT endpoint's
-        /// wMaxPacketSize, in whole four-byte events.
-        out_batch: usize,
 }
 
 /// What one pass of the bus task found to do.
@@ -246,17 +309,28 @@ async fn host_main(bus: &'static Bus, hub: &'static HubState<Controller>) -> cor
         let mut events = core::pin::pin!(bus.device_events(hub, delay_ms));
         let mut slots: [Option<Slot>; SLOTS] = [const { None }; SLOTS];
         //   the IN pipes are streams of one opaque type; an array of them is fine as long as
-        // the array never moves, which it does not: it lives in this pinned future
+        // the array never moves, which it does not: it lives in this pinned future. The writers
+        // are futures of one opaque type, kept the same way
         let open_pipe = move |device: &cotton_usb_host::usb_bus::UsbDevice, ep: u8, max_packet: u16| bus.interrupt_endpoint_in(device, ep, max_packet.clamp(8, 64), 1);
         let mut pipes = no_pipes(&open_pipe);
-        let mut out_buf = [0u8; 64];
+        let start_writer = move |idx: usize, out: BulkOut, batch: usize| write_slot(bus, idx, out, batch);
+        let mut writers = no_writers(&start_writer);
 
         loop {
                 let step = poll_fn(|cx| {
+                        poll_writers(&mut writers, cx);
                         if let Poll::Ready(Some(ev)) = events.as_mut().poll_next(cx) {
                                 return Poll::Ready(Step::Event(ev));
                         }
                         for (i, pipe) in pipes.iter_mut().enumerate() {
+                                //   NOT TAKEN WITHOUT ROOM FOR IT. Read while the application has
+                                // not yet collected what came before, a packet overran the slot's
+                                // queue and its events were lost; left in the pipe, it fills the
+                                // pipe's ring, a full ring is not polled, and the instrument keeps
+                                // its messages until there is room for them
+                                if RX[i].len() + PACKET_EVENTS > RX_DEPTH {
+                                        continue;
+                                }
                                 if let Some(p) = pipe.as_mut() {
                                         // SAFETY: the array is a local of a pinned future and is never moved
                                         let p = unsafe { Pin::new_unchecked(p) };
@@ -273,7 +347,7 @@ async fn host_main(bus: &'static Bus, hub: &'static HubState<Controller>) -> cor
                         Step::Event(DeviceEvent::Connect(device, info)) => {
                                 let daddr = device.address();
                                 let mut cfg = MidiConfig::default();
-                                if let Err(e) = bus.get_configuration(&device, &mut cfg).await {
+                                if let Err(e) = alongside(bus.get_configuration(&device, &mut cfg), &mut writers).await {
                                         light_core::warn!("usb: device {} ({:04x}:{:04x}): configuration unreadable: {}", daddr, info.vid, info.pid, err_name(e));
                                         continue;
                                 }
@@ -285,14 +359,13 @@ async fn host_main(bus: &'static Bus, hub: &'static HubState<Controller>) -> cor
                                         light_core::warn!("usb: device {} ({:04x}:{:04x}): no free MIDI slot", daddr, info.vid, info.pid);
                                         continue;
                                 };
-                                let mut configured = match bus.configure(device, cfg.config_value).await {
+                                let mut configured = match alongside(bus.configure(device, cfg.config_value), &mut writers).await {
                                         Ok(d) => d,
                                         Err(e) => {
                                                 light_core::warn!("usb: device {}: configure failed: {}", daddr, err_name(e));
                                                 continue;
                                         }
                                 };
-                                let out = configured.open_out_endpoint(ep_out).ok();
                                 pipes[idx] = Some(open_pipe(&configured, ep_in, cfg.in_max_packet));
                                 //   NO MORE THAN THE ENDPOINT TAKES IN ONE PACKET. Events written while
                                 // a write is in flight go out together in the next one, and the stack
@@ -300,8 +373,11 @@ async fn host_main(bus: &'static Bus, hub: &'static HubState<Controller>) -> cor
                                 // An instrument with a 4-byte endpoint kept the first event of such a
                                 // packet and lost the rest -- the note-offs of a released chord, which
                                 // arrive a millisecond apart, and so notes that never stopped
-                                let out_batch = (usize::from(cfg.out_max_packet).clamp(4, out_buf.len())) & !3;
-                                slots[idx] = Some(Slot { daddr, out, out_batch });
+                                let out_batch = (usize::from(cfg.out_max_packet).clamp(4, 64)) & !3;
+                                if let Ok(out) = configured.open_out_endpoint(ep_out) {
+                                        writers[idx] = Some(start_writer(idx, out, out_batch));
+                                }
+                                slots[idx] = Some(Slot { daddr });
                                 //   two lines, each inside the log's message capacity
                                 light_core::info!("usb: device {} ({:04x}:{:04x}): configuration {}, MIDI interface {}, {} endpoints seen", daddr, info.vid, info.pid, cfg.config_value, cfg.interface.unwrap_or(0), cfg.endpoints_seen);
                                 light_core::info!("usb: device {}: in ep {} ({} cables, {} bytes), out ep {} ({} cables, {} bytes)", daddr, ep_in, cfg.rx_cables, cfg.in_max_packet, ep_out, cfg.tx_cables, cfg.out_max_packet);
@@ -317,6 +393,8 @@ async fn host_main(bus: &'static Bus, hub: &'static HubState<Controller>) -> cor
                                 for (i, slot) in slots.iter_mut().enumerate() {
                                         if slot.as_ref().is_some_and(|s| gone.contains(s.daddr)) {
                                                 pipes[i] = None;
+                                                // a write in flight is cancelled with it
+                                                writers[i] = None;
                                                 *slot = None;
                                                 let _ = EVENTS.push(MidiEvent::Unmounted { idx: i as u8 });
                                         }
@@ -335,25 +413,7 @@ async fn host_main(bus: &'static Bus, hub: &'static HubState<Controller>) -> cor
                                 }
                         }
                         Step::Idle => {
-                                // what the application wrote, a burst per slot, then let the pass end
-                                for (i, slot) in slots.iter().enumerate() {
-                                        let Some((out, batch)) = slot.as_ref().and_then(|s| Some((s.out.as_ref()?, s.out_batch))) else { continue };
-                                        let mut n = 0;
-                                        while n + 4 <= batch {
-                                                match TX[i].pop() {
-                                                        Some(p) => {
-                                                                out_buf[n..n + 4].copy_from_slice(&p);
-                                                                n += 4;
-                                                        }
-                                                        None => break,
-                                                }
-                                        }
-                                        if n > 0 {
-                                                if let Err(e) = bus.bulk_out_transfer(out, &out_buf[..n], TransferType::FixedSize).await {
-                                                        light_core::warn!("usb: slot {} write failed: {}", i, err_name(e));
-                                                }
-                                        }
-                                }
+                                // nothing arrived: the writers have had their turn, let the pass end
                                 yield_now().await;
                         }
                 }
