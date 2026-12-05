@@ -354,7 +354,10 @@ fall back to the previous image uses three more things, all RP2350-only:
   signs the image with `LIGHT_SIGNING_KEY` and stamps it with the version. Set the key to yours:
   `set(LIGHT_SIGNING_KEY "${CMAKE_CURRENT_LIST_DIR}/keys/dev.pem" CACHE FILEPATH "" FORCE)`. A
   development key is public and protects nothing; a release is signed with one that never
-  appears in the repository.
+  appears in the repository. Keep that one in 1Password, put its secret reference in
+  `project.config.ps1` as `Signing = @{ KeyRef = 'op://<vault>/<item>/<field>' }`, and sign with
+  `scripts/sign.ps1`: it builds the target and its bootloader with the key served from memory for
+  that build only, and leaves the signed images in `build-signed/<target>/`.
 - `light_add_bootloader(<name> LAYOUT <partitions.json> [SIGN <key>])` builds the small
   bootloader that carries the flash map (an A/B pair of application slots and a data partition),
   picks the slot with the newer version, verifies it, and hands over. Name it as the target's

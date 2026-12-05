@@ -20,8 +20,52 @@
 # SDK already owns the order of seal/encrypt/package around the link, and doing it again here was
 # a second implementation of the same sequence.
 
+#   THE PRODUCTION KEY IS NEVER A FILE. A release build (scripts/light-sign.ps1) takes it from a
+# vault and serves it on a named pipe for the length of the build, and LIGHT_SIGNING_KEY_SERVED
+# names that pipe: it replaces LIGHT_SIGNING_KEY for every image and bootloader that does not name
+# a key of its own. picotool reads it through the pipe like a file (LightPicotool.cmake), and the
+# script answers no one but this tree's picotool. Set by the script, not by hand.
+include(${CMAKE_CURRENT_LIST_DIR}/LightPicotool.cmake)
+
 set(LIGHT_SIGNING_KEY "${CMAKE_CURRENT_LIST_DIR}/../keys/dev.pem" CACHE FILEPATH
         "the key images and bootloaders are signed with; the development key by default")
+set(LIGHT_SIGNING_KEY_SERVED "" CACHE STRING
+        "the named pipe a release script serves the signing key on, replacing LIGHT_SIGNING_KEY; set by light-sign.ps1")
+
+#   The key a target signs with: the one it names, else the served key, else LIGHT_SIGNING_KEY.
+function(_light_signing_key TARGET given out)
+        if(NOT "${given}" STREQUAL "")
+                set(${out} "${given}" PARENT_SCOPE)
+                return()
+        endif()
+        if(NOT LIGHT_SIGNING_KEY_SERVED)
+                set(${out} "${LIGHT_SIGNING_KEY}" PARENT_SCOPE)
+                return()
+        endif()
+        if(NOT LIGHT_SIGNING_KEY_SERVED MATCHES "^[/\\\\][/\\\\]\\.[/\\\\]pipe[/\\\\][^/\\\\]+\\.pem$")
+                message(FATAL_ERROR "LIGHT_SIGNING_KEY_SERVED must be a named pipe ending .pem (\\\\.\\pipe\\<name>.pem), not '${LIGHT_SIGNING_KEY_SERVED}'")
+        endif()
+        #   the SDK compares a key with its example keys when it configures, by opening it -- a pipe
+        # with no one serving it yet is merely a comparison that fails, but there is nothing to
+        # learn from it either
+        set_target_properties(${TARGET} PROPERTIES PICO_ALLOW_EXAMPLE_KEYS TRUE)
+        #   and it lists the key among the link's inputs, so ninja would look for the pipe on every
+        # build of the tree and refuse to build when no one is serving it. The image is re-sealed on
+        # every served build anyway (the pipe's name is new each time, which changes the command),
+        # so the dependency is taken back out once the SDK has finished adding it. (A deferred call's
+        # arguments are read when it runs, by which time TARGET means nothing -- so the name is
+        # written into the call now.)
+        cmake_language(EVAL CODE "cmake_language(DEFER DIRECTORY [[${CMAKE_SOURCE_DIR}]] CALL _light_drop_served_key_dependency [[${TARGET}]])")
+        set(${out} "${LIGHT_SIGNING_KEY_SERVED}" PARENT_SCOPE)
+endfunction()
+
+function(_light_drop_served_key_dependency TARGET)
+        get_target_property(deps ${TARGET} LINK_DEPENDS)
+        if(deps)
+                list(REMOVE_ITEM deps "${LIGHT_SIGNING_KEY_SERVED}")
+                set_target_properties(${TARGET} PROPERTIES LINK_DEPENDS "${deps}")
+        endif()
+endfunction()
 
 #   VERSION beats the derived one, which beats nothing at all. A device with two slots picks
 # between them BY VERSION, so an image with no version is one the bootloader cannot prefer: every
@@ -66,9 +110,7 @@ function(light_seal_image TARGET)
                 message(STATUS "light_seal_image(${TARGET}): not sealed -- the RP2040 boot ROM does not verify images")
                 return()
         endif()
-        if(NOT DEFINED S_SIGN)
-                set(S_SIGN "${LIGHT_SIGNING_KEY}")
-        endif()
+        _light_signing_key(${TARGET} "${S_SIGN}" S_SIGN)
         _light_image_version("${S_VERSION}" major minor)
 
         get_target_property(trustzone ${TARGET} LIGHT_TRUSTZONE)
@@ -120,9 +162,7 @@ function(light_bootloader_map TARGET)
         if(NOT DEFINED B_LAYOUT)
                 message(FATAL_ERROR "light_bootloader_map(${TARGET}) needs LAYOUT <json>")
         endif()
-        if(NOT DEFINED B_SIGN)
-                set(B_SIGN "${LIGHT_SIGNING_KEY}")
-        endif()
+        _light_signing_key(${TARGET} "${B_SIGN}" B_SIGN)
         get_filename_component(layout_abs "${B_LAYOUT}" ABSOLUTE)
         pico_sign_binary(${TARGET} "${B_SIGN}")
         pico_embed_pt_in_binary(${TARGET} "${layout_abs}")

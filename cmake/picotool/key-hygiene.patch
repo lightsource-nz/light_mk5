@@ -1,0 +1,270 @@
+diff --git a/bintool/bintool.cpp b/bintool/bintool.cpp
+index 9d54431..e328653 100644
+--- a/bintool/bintool.cpp
++++ b/bintool/bintool.cpp
+@@ -17,6 +17,7 @@
+     #include <mbedtls/pk.h>
+     #include <mbedtls/ecp.h>
+     #include <mbedtls/error.h>
++    #include <mbedtls/platform_util.h>
+ #endif
+ 
+ #include "bintool.h"
+@@ -34,34 +35,71 @@ template<typename T> void dumper(const char *msg, const T& foop) {
+ }
+ 
+ #if HAS_MBEDTLS
++// The key file is read front to back and never sought in, so it may be a pipe as well as a file:
++// a key served from a vault for the length of a build never has to be written to disk. Every copy
++// of the key this makes -- the PEM text and the parsed key -- is zeroed before it is let go.
+ int read_keys(const std::string &filename, public_t *public_key, private_t *private_key) {
+     mbedtls_pk_context pk_ctx;
+     int rc;
+ 
++    // the PEM text, NUL-terminated as mbedtls requires of PEM input; a signing key is a few hundred
++    // bytes, so a fixed buffer suffices and there is no reallocation to leave copies behind
++    unsigned char pem[8192];
++    size_t pem_len = 0;
++    FILE *file = fopen(filename.c_str(), "rb");
++    if (!file) {
++        fail(ERROR_FORMAT, "Failed to open key file %s", filename.c_str());
++        return -1;
++    }
++    bool too_large = false;
++    for (;;) {
++        size_t got = fread(pem + pem_len, 1, sizeof(pem) - 1 - pem_len, file);
++        if (got == 0) break;
++        pem_len += got;
++        if (pem_len == sizeof(pem) - 1) {
++            too_large = fgetc(file) != EOF;
++            break;
++        }
++    }
++    bool read_failed = ferror(file) != 0;
++    fclose(file);
++    if (read_failed || too_large) {
++        mbedtls_platform_zeroize(pem, sizeof(pem));
++        fail(ERROR_FORMAT, too_large ? "Key file %s is too large" : "Failed to read key file %s", filename.c_str());
++        return -1;
++    }
++    pem[pem_len++] = 0;
++
+     mbedtls_pk_init(&pk_ctx);
+ #if MBEDTLS_VERSION_MAJOR >= 3
+     // This rng is only used for blinding when reading the key file
+     // As this should only be done on a secure computer, blinding is not required, so it's fine to not actually seed it with any entropy
+     mbedtls_ctr_drbg_context ctr_drbg;
+     mbedtls_ctr_drbg_init(&ctr_drbg);
+-    rc = mbedtls_pk_parse_keyfile(&pk_ctx, filename.c_str(), NULL, mbedtls_ctr_drbg_random, &ctr_drbg);
++    rc = mbedtls_pk_parse_key(&pk_ctx, pem, pem_len, NULL, 0, mbedtls_ctr_drbg_random, &ctr_drbg);
++    mbedtls_ctr_drbg_free(&ctr_drbg);
+ #else
+-    rc = mbedtls_pk_parse_keyfile(&pk_ctx, filename.c_str(), NULL);
++    rc = mbedtls_pk_parse_key(&pk_ctx, pem, pem_len, NULL, 0);
+ #endif
++    mbedtls_platform_zeroize(pem, sizeof(pem));
+     if (rc != 0) {
++        mbedtls_pk_free(&pk_ctx);
+         char error_string[128];
+         mbedtls_strerror(rc, error_string, sizeof(error_string));
+         fail(ERROR_FORMAT, "Failed to read key file %s, error %s", filename.c_str(), error_string);
+         return -1;
+     }
+-    
++
+     const mbedtls_ecp_keypair *keypair = mbedtls_pk_ec(pk_ctx);
+     if (!keypair) {
++        mbedtls_pk_free(&pk_ctx);
+         fail(ERROR_FORMAT, "Failed to parse key file %s", filename.c_str());
+     }
+     mbedtls_mpi_write_binary(&keypair->d, reinterpret_cast<unsigned char *>(private_key), 32);
+     mbedtls_mpi_write_binary(&keypair->Q.X, reinterpret_cast<unsigned char *>(public_key), 32);
+     mbedtls_mpi_write_binary(&keypair->Q.Y, reinterpret_cast<unsigned char *>(public_key) + 32, 32);
++    // frees the parsed key, zeroing it as it does
++    mbedtls_pk_free(&pk_ctx);
+     return 0;
+ }
+ #endif
+@@ -615,7 +653,7 @@ uint32_t calc_checksum(std::vector<uint8_t> bin) {
+ 
+ 
+ #if HAS_MBEDTLS
+-void hash_andor_sign_block(block *new_block, const public_t public_key, const private_t private_key, bool hash_value, bool sign, std::vector<uint8_t> to_hash) {
++void hash_andor_sign_block(block *new_block, const public_t public_key, const private_t &private_key, bool hash_value, bool sign, std::vector<uint8_t> to_hash) {
+     if (!(hash_value || sign)) {
+         // Don't need to add anything if not actually hashing or signing
+         return;
+@@ -891,7 +929,7 @@ std::vector<uint8_t> get_lm_hash_data(std::vector<uint8_t> bin, uint32_t storage
+ }
+ 
+ 
+-int hash_andor_sign(elf_file *elf, block *new_block, const public_t public_key, const private_t private_key, model_t model, bool hash_value, bool sign, bool clear_sram, bool pin_xip_sram) {
++int hash_andor_sign(elf_file *elf, block *new_block, const public_t public_key, const private_t &private_key, model_t model, bool hash_value, bool sign, bool clear_sram, bool pin_xip_sram) {
+     std::vector<uint8_t> to_hash = get_lm_hash_data(elf, new_block, model, clear_sram, pin_xip_sram);
+ 
+     hash_andor_sign_block(new_block, public_key, private_key, hash_value, sign, to_hash);
+@@ -926,7 +964,7 @@ int hash_andor_sign(elf_file *elf, block *new_block, const public_t public_key,
+ }
+ 
+ 
+-std::vector<uint8_t> hash_andor_sign(std::vector<uint8_t> bin, uint32_t storage_addr, uint32_t runtime_addr, block *new_block, const public_t public_key, const private_t private_key, model_t model, bool hash_value, bool sign, bool clear_sram, bool pin_xip_sram) {
++std::vector<uint8_t> hash_andor_sign(std::vector<uint8_t> bin, uint32_t storage_addr, uint32_t runtime_addr, block *new_block, const public_t public_key, const private_t &private_key, model_t model, bool hash_value, bool sign, bool clear_sram, bool pin_xip_sram) {
+     std::vector<uint8_t> to_hash = get_lm_hash_data(bin, storage_addr, runtime_addr, new_block, nullptr, model, clear_sram, pin_xip_sram);
+ 
+     hash_andor_sign_block(new_block, public_key, private_key, hash_value, sign, to_hash);
+@@ -1033,7 +1071,7 @@ void encrypt_guts(elf_file *elf, block *new_block, const aes_key_t aes_key, mode
+ }
+ 
+ 
+-int encrypt(elf_file *elf, block *new_block, const aes_key_t aes_key, const public_t public_key, const private_t private_key, model_t model, std::vector<uint8_t> iv_salt, bool hash_value, bool sign) {
++int encrypt(elf_file *elf, block *new_block, const aes_key_t aes_key, const public_t public_key, const private_t &private_key, model_t model, std::vector<uint8_t> iv_salt, bool hash_value, bool sign) {
+ 
+     std::vector<uint8_t> iv_data;
+     std::vector<uint8_t> enc_data;
+@@ -1127,7 +1165,7 @@ int encrypt(elf_file *elf, block *new_block, const aes_key_t aes_key, const publ
+ }
+ 
+ 
+-std::vector<uint8_t> encrypt(std::vector<uint8_t> bin, uint32_t storage_addr, uint32_t runtime_addr, block *new_block, const aes_key_t aes_key, const public_t public_key, const private_t private_key, model_t model, std::vector<uint8_t> iv_salt, bool hash_value, bool sign) {
++std::vector<uint8_t> encrypt(std::vector<uint8_t> bin, uint32_t storage_addr, uint32_t runtime_addr, block *new_block, const aes_key_t aes_key, const public_t public_key, const private_t &private_key, model_t model, std::vector<uint8_t> iv_salt, bool hash_value, bool sign) {
+     std::random_device rand{};
+     assert(rand.max() - rand.min() >= 256);
+ 
+diff --git a/bintool/bintool.h b/bintool/bintool.h
+index f8c60ff..576cdb7 100644
+--- a/bintool/bintool.h
++++ b/bintool/bintool.h
+@@ -4,6 +4,13 @@
+ 
+ #if HAS_MBEDTLS
+     #include "mbedtls_wrapper.h"
++    #include <mbedtls/platform_util.h>
++
++    // Zeroes a private key when it goes out of scope, however the scope is left -- fail() throws
++    struct private_key_wiper {
++        private_t &key;
++        ~private_key_wiper() { mbedtls_platform_zeroize(&key, sizeof(key)); }
++    };
+ #endif
+ #include "elf_file.h"
+ #include "metadata.h"
+@@ -18,7 +25,7 @@ typedef enum verified_t {
+ // Common
+ #if HAS_MBEDTLS
+     int read_keys(const std::string &filename, public_t *public_key, private_t *private_key);
+-    void hash_andor_sign_block(block *new_block, const public_t public_key, const private_t private_key, bool hash_value, bool sign, std::vector<uint8_t> to_hash = {});
++    void hash_andor_sign_block(block *new_block, const public_t public_key, const private_t &private_key, bool hash_value, bool sign, std::vector<uint8_t> to_hash = {});
+     bool detect_generic_load_map(std::shared_ptr<load_map_item> load_map, model_t model, bool &pin_xip_sram);
+     void remove_non_generic_load_map_entries(block *new_block, model_t model);
+ #endif
+@@ -27,9 +34,9 @@ typedef enum verified_t {
+ std::unique_ptr<block> find_first_block(elf_file *elf);
+ block place_new_block(elf_file *elf, std::unique_ptr<block> &first_block, model_t model, bool set_others_ignored=false);
+ #if HAS_MBEDTLS
+-    int hash_andor_sign(elf_file *elf, block *new_block, const public_t public_key, const private_t private_key, model_t model, bool hash_value, bool sign, bool clear_sram = false, bool pin_xip_sram = false);
++    int hash_andor_sign(elf_file *elf, block *new_block, const public_t public_key, const private_t &private_key, model_t model, bool hash_value, bool sign, bool clear_sram = false, bool pin_xip_sram = false);
+     void encrypt_guts(elf_file *elf, block *new_block, const aes_key_t aes_key, model_t model, std::vector<uint8_t> &iv_data, std::vector<uint8_t> &enc_data);
+-    int encrypt(elf_file *elf, block *new_block, const aes_key_t aes_key, const public_t public_key, const private_t private_key, model_t model, std::vector<uint8_t> iv_salt, bool hash_value, bool sign);
++    int encrypt(elf_file *elf, block *new_block, const aes_key_t aes_key, const public_t public_key, const private_t &private_key, model_t model, std::vector<uint8_t> iv_salt, bool hash_value, bool sign);
+ #endif
+ 
+ // Bins
+@@ -40,7 +47,7 @@ std::vector<std::unique_ptr<block>> get_all_blocks(std::vector<uint8_t> &bin, ui
+ block place_new_block(std::vector<uint8_t> &bin, uint32_t storage_addr, std::unique_ptr<block> &first_block, model_t model, bool set_others_ignored=false);
+ uint32_t calc_checksum(std::vector<uint8_t> bin);
+ #if HAS_MBEDTLS
+-    std::vector<uint8_t> hash_andor_sign(std::vector<uint8_t> bin, uint32_t storage_addr, uint32_t runtime_addr, block *new_block, const public_t public_key, const private_t private_key, model_t model, bool hash_value, bool sign, bool clear_sram = false, bool pin_xip_sram = false);
+-    std::vector<uint8_t> encrypt(std::vector<uint8_t> bin, uint32_t storage_addr, uint32_t runtime_addr, block *new_block, const aes_key_t aes_key, const public_t public_key, const private_t private_key, model_t model, std::vector<uint8_t> iv_salt, bool hash_value, bool sign);
++    std::vector<uint8_t> hash_andor_sign(std::vector<uint8_t> bin, uint32_t storage_addr, uint32_t runtime_addr, block *new_block, const public_t public_key, const private_t &private_key, model_t model, bool hash_value, bool sign, bool clear_sram = false, bool pin_xip_sram = false);
++    std::vector<uint8_t> encrypt(std::vector<uint8_t> bin, uint32_t storage_addr, uint32_t runtime_addr, block *new_block, const aes_key_t aes_key, const public_t public_key, const private_t &private_key, model_t model, std::vector<uint8_t> iv_salt, bool hash_value, bool sign);
+     void verify_block(std::vector<uint8_t> bin, uint32_t storage_addr, uint32_t runtime_addr, block *block, model_t model, verified_t &hash_verified, verified_t &sig_verified, get_more_bin_cb more_cb = nullptr);
+ #endif
+diff --git a/bintool/mbedtls_wrapper.c b/bintool/mbedtls_wrapper.c
+index c623ebd..97788c2 100644
+--- a/bintool/mbedtls_wrapper.c
++++ b/bintool/mbedtls_wrapper.c
+@@ -205,7 +205,7 @@ void mb_sign_sha256(const uint8_t *entropy, size_t entropy_size, const message_d
+                                      (const unsigned char *) entropy,
+                                      entropy_size)) != 0) {
+         DEBUG_LOG(" failed\n  ! mbedtls_ctr_drbg_seed returned %d\n", ret);
+-        return;
++        goto cleanup;
+     }
+ 
+     DEBUG_LOG(" ok\n");
+@@ -245,7 +245,7 @@ void mb_sign_sha256(const uint8_t *entropy, size_t entropy_size, const message_d
+                                              &out->der_len,
+                                              mbedtls_ctr_drbg_random, &ctr_drbg)) != 0) {
+         DEBUG_LOG(" failed\n  ! mbedtls_ecdsa_write_signature returned %d\n", ret);
+-        return;
++        goto cleanup;
+     }
+     DEBUG_LOG(" ok (signature length = %u)\n", (unsigned int) out->der_len);
+ 
+@@ -255,6 +255,12 @@ void mb_sign_sha256(const uint8_t *entropy, size_t entropy_size, const message_d
+     der_to_raw(out);
+ 
+     dump_buf("  + Raw Signature: ", (unsigned char*)out, 64);
++
++cleanup:
++    // the context holds the private key: freeing it zeroes it
++    mbedtls_ecdsa_free(&ctx_sign);
++    mbedtls_ctr_drbg_free(&ctr_drbg);
++    mbedtls_entropy_free(&entropy_ctx);
+ }
+ 
+ uint32_t mb_verify_signature_secp256k1(
+diff --git a/main.cpp b/main.cpp
+index 0c3b093..9f7ea39 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -5480,7 +5480,7 @@ uint32_t __noinline otp_calculate_ecc(uint16_t x) {
+ 
+ 
+ #if HAS_MBEDTLS
+-void sign_guts_elf(elf_file* elf, private_t private_key, public_t public_key, model_t model) {
++void sign_guts_elf(elf_file* elf, const private_t &private_key, public_t public_key, model_t model) {
+     std::unique_ptr<block> first_block = find_first_block(elf);
+     if (!first_block) {
+         // Throw a clearer error for RP2040 binaries with no block loop
+@@ -5571,7 +5571,7 @@ void sign_guts_elf(elf_file* elf, private_t private_key, public_t public_key, mo
+     );
+ }
+ 
+-vector<uint8_t> sign_guts_bin(iostream_memory_access in, private_t private_key, public_t public_key, uint32_t bin_start, uint32_t bin_size, model_t model) {
++vector<uint8_t> sign_guts_bin(iostream_memory_access in, const private_t &private_key, public_t public_key, uint32_t bin_start, uint32_t bin_size, model_t model) {
+     vector<uint8_t> bin = in.read_vector<uint8_t>(bin_start, bin_size, false);
+ 
+     std::unique_ptr<block> first_block = find_first_block(bin, bin_start);
+@@ -5801,6 +5801,7 @@ bool encrypt_command::execute(device_map &devices) {
+     }
+ 
+     private_t private_key = {};
++    private_key_wiper private_key_wiped{private_key};
+     public_t public_key = {};
+ 
+     if (settings.seal.sign) read_keys(settings.filenames[4], &public_key, &private_key);
+@@ -6166,6 +6167,7 @@ bool seal_command::execute(device_map &devices) {
+ 
+ 
+     private_t private_key = {};
++    private_key_wiper private_key_wiped{private_key};
+     public_t public_key = {};
+ 
+     if (settings.seal.sign) read_keys(settings.filenames[2], &public_key, &private_key);
+@@ -7960,6 +7962,7 @@ bool partition_create_command::execute(device_map &devices) {
+             settings.partition.sign ? "Signing" : ""
+         );
+         private_t private_key = {};
++        private_key_wiper private_key_wiped{private_key};
+         public_t public_key = {};
+         if (settings.partition.sign) {
+             read_keys(settings.filenames[3], &public_key, &private_key);
+@@ -9778,6 +9781,7 @@ bool otp_permissions_command::execute(device_map &devices) {
+ 
+ #if HAS_MBEDTLS
+     private_t private_key = {};
++    private_key_wiper private_key_wiped{private_key};
+     public_t public_key = {};
+ 
+     if (settings.seal.sign && settings.filenames[2].empty()) {

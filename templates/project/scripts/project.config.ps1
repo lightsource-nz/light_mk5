@@ -42,5 +42,11 @@
                 Ctest  = $true
         }
 
+        #   the production signing key, as a 1Password secret reference (op://<vault>/<item>/<field>),
+        # for scripts/sign.ps1. Only the reference lives here; every other build signs with keys/dev.pem
+        Signing = @{
+                KeyRef = ''
+        }
+
         DefaultTarget = '__PROJECT___pico2'
 }

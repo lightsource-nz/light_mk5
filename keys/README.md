@@ -12,4 +12,7 @@ hardware holds — is reproducible from this repository.
 - Generate a key (secp256k1, the curve the boot facility verifies):
   `openssl ecparam -name secp256k1 -genkey -noout -out <name>.pem`
 - The build signs with `dev.pem` unless it is told otherwise; the release build is told otherwise.
+  Keep the production key in 1Password and sign with `scripts/sign.ps1 -KeyRef op://<vault>/<item>/<field>`
+  (`scripts/light-sign.ps1` in the framework): the key is read into memory for the length of that
+  build, served only to the build's own picotool, and zeroed after. It is never written to a file.
 - Never give a production board the development key, and never copy a production key to a bench.

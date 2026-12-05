@@ -44,7 +44,11 @@ between them.
 - **Build.** `light_seal_image(<target> [VERSION] [ENCRYPT])` signs a target's image and stamps the
   version a device compares between slots; `light_bootloader_map(<bootloader> LAYOUT <json>)` embeds
   the flash map in the bootloader that reads it, so the two are one signed artefact. Both default to
-  the development key, overridden for a release.
+  the development key (`LIGHT_SIGNING_KEY`). A release is signed by `scripts/light-sign.ps1`
+  (wrapped per project as `scripts/sign.ps1`), which reads the production key from 1Password by
+  secret reference (`-KeyRef op://…`, or the project's `Signing.KeyRef`) and rebuilds the target and
+  its bootloader with `LIGHT_SIGNING_KEY_SERVED` naming a pipe it serves the key on; the signed
+  images are copied to `build-signed/<target>/`, and the tree is put back to the development key.
 - **The bootloader** is a firmware target of the framework's, built per chip family: it loads the
   map, picks the better of an A/B pair, and chains to it. An application names no part of it.
 - **Assets.** The blob helpers (`light_add_font`, `light_add_theme`, `light_add_ui`), called without
@@ -92,12 +96,33 @@ between them.
 - **Development and production keys are different, and the development key is public.** It lives in
   the repository, protects nothing, and exists so that the whole path — sign, verify, update,
   commit — is exercisable by anyone with the source. The production key never leaves its secret
-  store.
+  store **for disk**: it is read into one fixed in-memory buffer for the length of a signed build,
+  served over a named pipe that only the build tree's own signing tool is answered on (current user
+  only, a fresh random name created as its first instance, and the client's executable checked on
+  every connection), and zeroed when the build ends, whether it succeeded or not. The signing tool
+  zeroes its own copies — the key text, the parsed key, the signing context — before it lets them go.
+  Nothing caches it: not the script (no strings, no buffered reads), not the secret store's command
+  line (`--cache=false`), not the build tree (the cache holds only the pipe's name).
 - **A shipped device has no debugger.** Closing debug access is part of securing a unit, so the
   console, the panic relay and the fault recorder are the only diagnostic channel a field unit has;
   they are not optional comforts.
 
 ## Notable design decisions and constraints
+
+- **The platform's signing tool is patched, not replaced** (mk5 decision, reference implementation:
+  picotool, `cmake/picotool/key-hygiene.patch`, built by `cmake/LightPicotool.cmake` in place of the
+  SDK's own download). As shipped it reads a key only from a file it can seek in, copies the key by
+  value through every signing call, and frees neither the parsed key nor the signing context — so a
+  key served without touching disk could not be read, and one read from a file outlived its use. The
+  patch reads the key front to back (a pipe is then as good as a file), passes it by reference, and
+  zeroes every copy. A development key in an ordinary file reads exactly as before, so one tool signs
+  both. The patch is written against the version the SDK asks for and fails the configure loudly
+  when that version moves.
+- **Production signing re-seals inside the build, not after it.** Re-signing a finished image would
+  be a second implementation of the platform's seal-and-package sequence; serving the key to the
+  ordinary build keeps that sequence single. The pipe's name is new on every signed build, which
+  changes the seal command and so forces every image to be re-sealed, and the served key is dropped
+  from the link's dependencies so a tree whose pipe is closed still builds.
 
 - **The bootloader exists because choosing is not verifying.** Hardware verifies the one image it is
   pointed at; it does not compare two slots' versions and elect one. So the framework supplies a

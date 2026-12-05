@@ -1,0 +1,2 @@
+# a patch is applied byte for byte: line-ending conversion on checkout would corrupt it
+*.patch -text
