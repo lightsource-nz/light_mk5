@@ -12,9 +12,13 @@
 #
 #   INSTALLED WHERE THE SDK INSTALLS ITS OWN (the tree's _deps/picotool), which is where the flash
 # scripts look for it (scripts/lib/LightImage.psm1).
+#
+#   ONLY WHERE THE PICO SDK IS. Its version names the picotool to fetch; a tree without it (a
+# bare-CMSIS board) seals nothing with picotool, and without a version would fetch picotool's
+# development head, which the patch is not written against.
 include_guard(GLOBAL)
 
-if(NOT TARGET picotool)
+if(NOT TARGET picotool AND DEFINED PICO_SDK_VERSION_STRING)
         include(ExternalProject)
         include(FetchContent)
 
