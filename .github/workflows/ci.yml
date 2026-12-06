@@ -11,8 +11,7 @@
 # framework out a second time over the commit under test). A leg proves its tree configures,
 # compiles, links, seals and signs; it does not prove the board runs -- that is still verified on
 # the bench, per board, before anything is called done.
-#   touch349 and touch4 are left out until their board headers reach the pico-sdk fork (see the
-# matrix). The RISC-V presets are not built here: they need the Hazard3 toolchain, which
+#   The RISC-V presets are not built here: they need the Hazard3 toolchain, which
 # light-env.ps1 keeps off PATH and hands to the preset through PICO_TOOLCHAIN_PATH -- a second
 # toolchain install for two configurations whose C and Rust are the ARM ones recompiled.
 name: CI
@@ -92,20 +91,16 @@ jobs:
             targets: ui_demo_touch28
             tree: build-touch28
             pico_sdk: true
-          #   NOT BUILT: touch349 and touch4. Their PICO_BOARD headers
-          # (waveshare_rp2350_touch_lcd_3.49.h, waveshare_rp2350_touch_lcd_4.h) are not on the
-          # pico-sdk fork's master, so neither tree can configure from a fresh checkout. Push the
-          # headers to the fork and these two legs go back in:
-          #   - name: touch349 (RP2350B)
-          #     preset: conf-light_mk5-touch349-debug
-          #     targets: ui_demo_touch349 dictaphone_touch349 dictaphone_wide_touch349 light_lui_touch349
-          #     tree: build-touch349
-          #     pico_sdk: true
-          #   - name: touch4 (RP2350)
-          #     preset: conf-light_mk5-touch4-debug
-          #     targets: ui_demo_touch4
-          #     tree: build-touch4
-          #     pico_sdk: true
+          - name: touch349 (RP2350B)
+            preset: conf-light_mk5-touch349-debug
+            targets: ui_demo_touch349 dictaphone_touch349 dictaphone_wide_touch349 light_lui_touch349
+            tree: build-touch349
+            pico_sdk: true
+          - name: touch4 (RP2350)
+            preset: conf-light_mk5-touch4-debug
+            targets: ui_demo_touch4
+            tree: build-touch4
+            pico_sdk: true
           #   bare CMSIS: no Pico SDK involved at all, and the checkout is left out to prove it
           - name: mini_stm32h7 (STM32H743, bare CMSIS)
             preset: conf-light_mk5-mini-stm32h7-debug
