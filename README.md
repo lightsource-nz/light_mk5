@@ -5,7 +5,8 @@ framework the lightsource projects build on.
 
 The architecture it proved out and runs on: **Rust framework code linked as a `no_std` staticlib
 into a firmware executable that pico-sdk's CMake still owns.** The C shell keeps crt0, boot2, the
-linker script, multicore launch, PIO and TinyUSB; Rust owns everything above the runtime. CMake
+linker script, multicore launch and PIO; Rust owns everything above the runtime, the USB stacks
+included. CMake
 stays the outer build driver so the shared `light-*.ps1` script layer keeps working unchanged. The
 same shape carries the bare-CMSIS STM32 ports, where a small C shell stands in for pico-sdk.
 
@@ -43,8 +44,10 @@ the ones above it in this list and never on a port:
     crates/light-power      power supply management: operating points, contracts, the request
                             ceiling that keeps a live rail survivable; the HUSB238 PD sink
     crates/light-rp2        RP2 chip port: the RP2040 or the RP2350 (feature rp2040 | rp2350),
-                            one source over the chip's pac; both RP2350 ISAs; TinyUSB host
-                            (usb-host). The chip only -- no board knows it exists
+                            one source over the chip's pac; both RP2350 ISAs; the USB device
+                            controller (usb-device, usb-console) and the USB host over the
+                            native controller or PIO (usb-host, usb-host-pio). The chip only --
+                            no board knows it exists
     crates/light-stm32h7    STM32H743 chip port, raw registers over bare CMSIS
     crates/light-stm32f4    STM32F411 chip port, the same shape
     tools/crush             font-crusher in Rust: renders TrueType into the LGF bitmap font format

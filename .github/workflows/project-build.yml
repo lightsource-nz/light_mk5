@@ -58,6 +58,12 @@ on:
         description: 'check out the pico-sdk fork; not needed by the bare-CMSIS STM32 boards'
         type: boolean
         default: true
+      pico_sdk_submodules:
+        description: 'space-separated pico-sdk submodules to fetch: by default the two the framework
+          uses, mbedtls (picotool signs with it) and cyw43-driver (the radio firmware). A project
+          that builds on another, such as lib/tinyusb, names it here'
+        type: string
+        default: lib/mbedtls lib/cyw43-driver
       rust_targets:
         description: 'space-separated rustup targets to install. All three ARM ABIs the framework
           builds for by default, so a caller never has to restate its presets'' Rust_CARGO_TARGET'
@@ -98,16 +104,23 @@ jobs:
           submodules: recursive
 
       #   the vendored fork, not raspberrypi/pico-sdk: it carries the board headers for the
-      # Waveshare boards and local patches these projects depend on. Non-recursive -- that
-      # fetches tinyusb and mbedtls, which the USB stacks and the signing need, without their
-      # own trees, which nothing here uses
+      # Waveshare boards and local patches these projects depend on. Its submodules are fetched
+      # by name in the next step rather than all of them, so a build depends only on what it
+      # uses -- a submodule it never builds cannot fail its checkout
       - uses: actions/checkout@v5
         if: inputs.pico_sdk
         with:
           repository: lightsource-nz/pico-sdk
           ref: master
           path: pico-sdk
-          submodules: true
+
+      #   non-recursive: each submodule without its own submodules, which nothing here uses
+      - name: fetch pico-sdk submodules
+        if: inputs.pico_sdk && inputs.pico_sdk_submodules != ''
+        working-directory: pico-sdk
+        env:
+          SUBMODULES: ${{ inputs.pico_sdk_submodules }}
+        run: git submodule update --init --depth 1 $SUBMODULES
 
       - name: install build tools
         run: |
