@@ -49,6 +49,13 @@ between them.
   secret reference (`-KeyRef op://…`, or the project's `Signing.KeyRef`) and rebuilds the target and
   its bootloader with `LIGHT_SIGNING_KEY_SERVED` naming a pipe it serves the key on; the signed
   images are copied to `build-signed/<target>/`, and the tree is put back to the development key.
+- **Verification before a board.** `scripts/light-verify.ps1` (per project `scripts/verify.ps1`)
+  makes the boot ROM's check offline, from a tree's built images: each signature verifies, carries
+  the expected public key (the development key's unless told otherwise), and matches the key hash
+  written for the board's OTP; a copy with one byte changed must be refused, or the check itself is
+  reported broken. The framework's CI runs it on every target it signs (mk5 decision): a signature
+  nothing checks can stop being made, or be made with the wrong key, unnoticed until a board
+  refuses to boot.
 - **The bootloader** is a firmware target of the framework's, built per chip family: it loads the
   map, picks the better of an A/B pair, and chains to it. An application names no part of it.
 - **Assets.** The blob helpers (`light_add_font`, `light_add_theme`, `light_add_ui`), called without

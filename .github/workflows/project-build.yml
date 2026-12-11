@@ -54,6 +54,12 @@ on:
         description: 'build directory the preset owns, relative to the project (for artifacts)'
         type: string
         required: true
+      signed_targets:
+        description: 'space-separated targets whose images must be signed with the development
+          key (keys/dev.pem), checked once they are built. Leave empty for a configuration that
+          signs nothing (the RP2040, the bare-CMSIS boards)'
+        type: string
+        default: ''
       pico_sdk:
         description: 'check out the pico-sdk fork; not needed by the bare-CMSIS STM32 boards'
         type: boolean
@@ -175,6 +181,22 @@ jobs:
           foreach ($t in $env:TARGETS.Split(' ', [StringSplitOptions]::RemoveEmptyEntries)) {
                   ./scripts/build.ps1 -Target $t -Preset $env:PRESET
           }
+
+      #   every build signs, and a CI build signs with the development key, because nothing tells
+      # it otherwise (cmake/LightSecure.cmake). This checks that it did: each signature verifies,
+      # carries the development key, matches the key hash written for the board's OTP, and a copy
+      # with one byte changed is refused. The framework's script rather than a project wrapper, so
+      # a project need not carry one to be checked
+      - name: verify signatures
+        if: inputs.signed_targets != ''
+        working-directory: ${{ inputs.project }}
+        shell: pwsh
+        env:
+          TARGETS: ${{ inputs.signed_targets }}
+          PRESET: ${{ inputs.preset }}
+        run: |
+          $verify = Join-Path $env:GITHUB_WORKSPACE 'light_mk5/scripts/light-verify.ps1'
+          & $verify -Target $env:TARGETS.Split(' ', [StringSplitOptions]::RemoveEmptyEntries) -Preset $env:PRESET -ProjectRoot (Get-Location).Path
 
       #   by TARGET NAME rather than by glob, because the platforms disagree about what they
       # produce: the RP2 boards get .uf2/.elf/.bin/.hex from pico_add_extra_outputs(), sealed and
