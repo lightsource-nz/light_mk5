@@ -41,6 +41,19 @@ function(light_add_secure_monitor NAME)
         endforeach()
         find_program(LIGHT_SECURE_CARGO cargo PATHS "$ENV{USERPROFILE}/.cargo/bin" "$ENV{HOME}/.cargo/bin" REQUIRED)
 
+        #   the toolchain file names the nightly WITH a Windows host, because a bare dated channel
+        # resolves there to the GNU host, whose build scripts do not link. Anywhere else that host
+        # cannot run at all, so the same nightly is asked for by date alone, which resolves to the
+        # machine's own host -- one date, kept in one file
+        set(toolchain_env)
+        if(NOT CMAKE_HOST_WIN32)
+                file(READ "${LIGHT_SECURE_MONITOR_DIR}/rust-toolchain.toml" toml)
+                if(NOT toml MATCHES "channel = \"(nightly-[0-9]+-[0-9]+-[0-9]+)")
+                        message(FATAL_ERROR "no dated nightly channel in ${LIGHT_SECURE_MONITOR_DIR}/rust-toolchain.toml")
+                endif()
+                set(toolchain_env "RUSTUP_TOOLCHAIN=${CMAKE_MATCH_1}")
+        endif()
+
         set(dir "${CMAKE_CURRENT_BINARY_DIR}/${NAME}")
         set(elf "${dir}/thumbv8m.main-none-eabi/release/light-secure-rp2350")
         set(bin "${dir}/${NAME}.bin")
@@ -58,6 +71,7 @@ function(light_add_secure_monitor NAME)
                 COMMAND ${CMAKE_COMMAND} -E env
                         --unset=RUSTUP_TOOLCHAIN --unset=RUSTFLAGS --unset=CARGO_ENCODED_RUSTFLAGS --unset=CARGO_BUILD_TARGET
                         RUSTUP_AUTO_INSTALL=0
+                        ${toolchain_env}
                         LIGHT_SECURE_SYS_HZ=${M_SYS_HZ}
                         LIGHT_SECURE_PLL_SYS_VCO_HZ=${M_PLL_SYS_VCO_HZ}
                         LIGHT_SECURE_PLL_SYS_POSTDIV1=${M_PLL_SYS_POSTDIV1}

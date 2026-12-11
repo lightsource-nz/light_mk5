@@ -16,9 +16,10 @@
 #   4. a copy of the .uf2 with one byte changed reads as NOT verified. picotool exits 0 either way
 #      and only says so in its output, so this proves the check above can fail at all.
 #
-#   THE KEY defaults to the framework's development key (keys/dev.pem). -Key takes any PEM holding
-# the public half -- an EC private key as openssl writes it, or a public key -- for a tree a project
-# has told to sign with a key of its own (LIGHT_SIGNING_KEY).
+#   THE KEY defaults to the project's development key (<project>/keys/dev.pem), which is the
+# framework's own for a project that keeps none: a project that ships separately signs with its own
+# (LIGHT_SIGNING_KEY). -Key takes any PEM holding the public half -- an EC private key as openssl
+# writes it, or a public key.
 #
 # USAGE:  light-verify.ps1 -Target <name>[,<name>...] [-Preset <name>] [-Key <pem>] [-ProjectRoot <path>]
 param(
@@ -34,7 +35,10 @@ Import-Module (Join-Path $PSScriptRoot 'lib/LightImage.psm1')
 . (Join-Path $PSScriptRoot 'light-env.ps1') -Quiet
 
 $config = Get-LightProjectConfig -ProjectRoot ($ProjectRoot ? $ProjectRoot : (Get-LightProjectRoot))
-if (-not $Key) { $Key = Join-Path $PSScriptRoot '../keys/dev.pem' }
+if (-not $Key) {
+        $Key = Join-Path $config.Root 'keys/dev.pem'
+        if (-not (Test-Path $Key)) { $Key = Join-Path $PSScriptRoot '../keys/dev.pem' }
+}
 if (-not (Test-Path $Key)) { throw "no key at '$Key'" }
 
 #   The public key in a PEM, as the 64 bytes X||Y an image carries.

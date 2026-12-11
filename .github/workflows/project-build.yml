@@ -56,10 +56,15 @@ on:
         required: true
       signed_targets:
         description: 'space-separated targets whose images must be signed with the development
-          key (keys/dev.pem), checked once they are built. Leave empty for a configuration that
-          signs nothing (the RP2040, the bare-CMSIS boards)'
+          key (the project''s keys/dev.pem, else the framework''s), checked once they are built.
+          Leave empty for a configuration that signs nothing (the RP2040, the bare-CMSIS boards)'
         type: string
         default: ''
+      secure_monitor:
+        description: 'install the nightly the TrustZone Secure monitor is built with, as its
+          rust-toolchain.toml names it. Only a configuration that builds a TrustZone image needs it'
+        type: boolean
+        default: false
       pico_sdk:
         description: 'check out the pico-sdk fork; not needed by the bare-CMSIS STM32 boards'
         type: boolean
@@ -144,6 +149,18 @@ jobs:
           RUST_TARGETS: ${{ inputs.rust_targets }}
         run: rustup target add $RUST_TARGETS
 
+      #   the monitor builds with a dated nightly, pinned in its own rust-toolchain.toml and asked
+      # for by date alone on this host (cmake/LightTrustZone.cmake); the build will not install it
+      # (RUSTUP_AUTO_INSTALL=0), so it is installed here, from the same line
+      - name: install the Secure monitor's nightly
+        if: inputs.secure_monitor
+        run: |
+          set -euo pipefail
+          toml="$GITHUB_WORKSPACE/light_mk5/secure/light-secure-rp2350/rust-toolchain.toml"
+          channel=$(grep -oE 'nightly-[0-9]+-[0-9]+-[0-9]+' "$toml" | head -n 1)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal --target thumbv8m.main-none-eabi
+
       - name: cache arm toolchain
         id: arm-cache
         uses: actions/cache@v4
@@ -184,7 +201,7 @@ jobs:
 
       #   every build signs, and a CI build signs with the development key, because nothing tells
       # it otherwise (cmake/LightSecure.cmake). This checks that it did: each signature verifies,
-      # carries the development key, matches the key hash written for the board's OTP, and a copy
+      # carries the project's development key, matches the key hash written for the board's OTP, and a copy
       # with one byte changed is refused. The framework's script rather than a project wrapper, so
       # a project need not carry one to be checked
       - name: verify signatures

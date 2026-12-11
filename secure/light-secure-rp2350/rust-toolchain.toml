@@ -1,6 +1,7 @@
 #   The nightly the TrustZone ABIs were evaluated on, named with its host triple: a bare dated
 # channel resolves to this machine's default host, which is the GNU one, and GNU-host build
-# scripts do not link here.
+# scripts do not link here. On any other host the build asks for the same date with that host
+# (cmake/LightTrustZone.cmake), and CI installs it from this line.
 [toolchain]
 channel = "nightly-2026-11-25-x86_64-pc-windows-msvc"
 targets = ["thumbv8m.main-none-eabi"]
