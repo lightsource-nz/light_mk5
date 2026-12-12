@@ -5,7 +5,8 @@
 # board that refuses to boot. The boot ROM's own check is the one that matters; this is the same
 # check made before an image leaves the build, offline, from the files.
 #
-# For each target, in the tree its preset owns:
+# For each target, in the tree its preset owns -- or, with -Directory, in a directory of images
+# copied out of it, such as the build-signed/<target>/ light-sign.ps1 leaves:
 #
 #   1. every signature in its .elf and .uf2 reads as verified (picotool checks it against the
 #      image's own bytes and the public key the image carries);
@@ -19,13 +20,18 @@
 #   THE KEY defaults to the project's development key (<project>/keys/dev.pem), which is the
 # framework's own for a project that keeps none: a project that ships separately signs with its own
 # (LIGHT_SIGNING_KEY). -Key takes any PEM holding the public half -- an EC private key as openssl
-# writes it, or a public key.
+# writes it, or a public key. A production-signed image is checked against the production key's
+# public half, which is not secret and can live in the repository.
 #
-# USAGE:  light-verify.ps1 -Target <name>[,<name>...] [-Preset <name>] [-Key <pem>] [-ProjectRoot <path>]
+#   THE TREE IS NEEDED EITHER WAY: its picotool is the one that reads the images.
+#
+# USAGE:  light-verify.ps1 -Target <name>[,<name>...] [-Preset <name>] [-Key <pem>] [-Directory <path>]
+#                          [-ProjectRoot <path>]
 param(
         [Parameter(Mandatory)] [string[]]$Target,
         [string]$Preset,
         [string]$Key,
+        [string]$Directory,
         [string]$ProjectRoot
 )
 
@@ -74,6 +80,8 @@ function Get-ImageSignatures([string]$Picotool, [string]$Image) {
         return $sigs
 }
 
+#   the first target's preset; the targets of one call share a tree
+if (-not $Preset) { $Preset = Resolve-LightTargetPreset -Config $config -Target $Target[0] }
 $tree = Resolve-LightTree -Config $config -Preset $Preset
 $cache = Join-Path $tree 'CMakeCache.txt'
 if (-not (Test-Path $cache)) { throw "'$tree' is not configured -- build the targets first" }
@@ -83,6 +91,13 @@ if ($platform -match '^rp2040') { throw "'$tree' builds for the RP2040, whose bo
 
 $picotool = Find-LightPicotool -Tree $tree
 if (-not $picotool) { throw "no picotool in '$tree' -- build the targets first; the tree builds its own" }
+
+if ($Directory) {
+        if (-not (Test-Path $Directory -PathType Container)) { throw "no directory at '$Directory'" }
+        $images = (Resolve-Path $Directory).Path
+} else {
+        $images = Join-Path $tree 'module'
+}
 
 $expected = Get-PemPublicKey $Key
 $expectedHex = [Convert]::ToHexString($expected)
@@ -95,11 +110,11 @@ New-Item -ItemType Directory -Force $scratch | Out-Null
 $failures = @()
 try {
         foreach ($t in $Target) {
-                $files = Get-ChildItem -Path (Join-Path $tree 'module') -Recurse -File -Include "$t.elf", "$t.uf2", "$t.otp.json"
+                $files = Get-ChildItem -Path $images -Recurse -File -Include "$t.elf", "$t.uf2", "$t.otp.json"
                 $elf = $files | Where-Object Name -eq "$t.elf" | Select-Object -First 1
                 $uf2 = $files | Where-Object Name -eq "$t.uf2" | Select-Object -First 1
                 $otp = $files | Where-Object Name -eq "$t.otp.json" | Select-Object -First 1
-                if (-not $elf -or -not $uf2) { $failures += "${t}: no .elf and .uf2 under '$tree/module' -- build it first"; continue }
+                if (-not $elf -or -not $uf2) { $failures += "${t}: no .elf and .uf2 under '$images' -- build it first"; continue }
 
                 # 1 and 2
                 $unsigned = $false
@@ -144,5 +159,5 @@ try {
 
 if ($failures) {
         $failures | ForEach-Object { Write-Host "  FAILED $_" }
-        throw "$($failures.Count) signing check(s) failed in '$tree'"
+        throw "$($failures.Count) signing check(s) failed in '$images'"
 }

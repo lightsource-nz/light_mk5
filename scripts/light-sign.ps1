@@ -11,12 +11,14 @@
 #   3. it is served on a named pipe of a fresh random name, to this tree's picotool and nothing
 #      else (scripts/lib/LightSigningKey.psm1), while the tree is reconfigured to sign from that
 #      pipe (LIGHT_SIGNING_KEY_SERVED) and the target and its bootloader are built again;
-#   4. the signed images are copied out to build-signed/<target>/, and then -- whatever happened --
+#   4. the signed images are copied out to build-signed/<target>/, each with the <name>.otp.json
+#      that fuses a board with the production key's hash, and then -- whatever happened --
 #      the pipe is closed, the buffer zeroed, and the tree put back to signing with the
 #      development key, so the next ordinary build re-seals its images with that.
 #
 #   A DEVICE ACCEPTS ONLY THE KEY WHOSE HASH IS IN ITS OTP. A board provisioned with the
-# development key will refuse what this produces, and the other way round.
+# development key will refuse what this produces, and the other way round. Check the output with
+# light-verify.ps1 -Directory build-signed/<target> -Key <the production public key>.
 #
 # USAGE:  light-sign.ps1 [-Target <name>] [-Preset <name>] [-KeyRef op://<vault>/<item>/<field>]
 #                        [-AllowDirty] [-ProjectRoot <path>]
@@ -93,7 +95,7 @@ try {
         #   4. out of the tree before it goes back to the development key
         New-Item -ItemType Directory -Force $out | Out-Null
         foreach ($t in $targets) {
-                $found = Get-ChildItem -Path $tree -Recurse -File -Include "$t.elf", "$t.bin", "$t.uf2" |
+                $found = Get-ChildItem -Path $tree -Recurse -File -Include "$t.elf", "$t.bin", "$t.uf2", "$t.otp.json" |
                         Where-Object { $_.FullName -notmatch '[\\/]_deps[\\/]' }
                 if (-not $found) { throw "no images for '$t' under '$tree'" }
                 $found | Copy-Item -Destination $out -Force
